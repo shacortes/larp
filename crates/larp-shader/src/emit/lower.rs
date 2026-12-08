@@ -2284,7 +2284,7 @@ pub fn set_host_native_fp16(supported: bool) {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn native_fp16_enabled() -> bool {
@@ -5300,53 +5300,23 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    fn native_half_op(&mut self, op: &str, operands: &[V]) -> V {
+    fn native_half_bin(&mut self, op: &str, a: V, b: V) -> V {
         let c = self.cur;
         let i16 = self.s.m.int(16);
         let half = self.s.half();
-        let args: Vec<_> = operands.iter().map(|&bits| {
+        let [a, b] = [a, b].map(|bits| {
             let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
             self.s.m.cast(c, Cast::Bitcast, bits, half)
-        }).collect();
+        });
         let result = match op {
-            "add_f16" => self.s.m.bin(c, Bin::Add, args[0], args[1]),
-            "sub_f16" => self.s.m.bin(c, Bin::Sub, args[0], args[1]),
-            "subrev_f16" => self.s.m.bin(c, Bin::Sub, args[1], args[0]),
-            "mul_f16" => self.s.m.bin(c, Bin::Mul, args[0], args[1]),
-            _ => self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &args),
+            "add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+            "sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+            "subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+            "mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+            _ => unreachable!("a native half binary operation"),
         };
         let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
         self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
-    }
-
-    /// Narrow to FP16 using the host conversion. RTZ keeps signed infinities
-    /// and saturates finite overflow. The device supplies the NaN payload.
-    fn f16_bits_native(&mut self, f: V, rtz: bool) -> V {
-        let c = self.cur;
-        if !rtz {
-            let half = self.s.half();
-            let i16 = self.s.m.int(16);
-            let rounded = self.s.m.cast(c, Cast::FpTrunc, f, half);
-            let bits = self.s.m.cast(c, Cast::Bitcast, rounded, i16);
-            return self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
-        }
-
-        let rounded = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
-        let bits = self.as_int(f);
-        let magnitude_mask = self.s.m.i32(0x7fff_ffff);
-        let magnitude = self.s.m.bin(c, Bin::And, bits, magnitude_mask);
-        let limit = self.s.m.i32(65504.0f32.to_bits());
-        let infinity = self.s.m.i32(f32::INFINITY.to_bits());
-        let overflow = self.s.m.cmp(c, pred::IUGT, magnitude, limit);
-        let finite = self.s.m.cmp(c, pred::IULT, magnitude, infinity);
-        let overflow = self.s.m.bin(c, Bin::And, overflow, finite);
-        let shift = self.s.m.i32(16);
-        let sign = self.s.m.bin(c, Bin::LShr, bits, shift);
-        let sign_mask = self.s.m.i32(0x8000);
-        let sign = self.s.m.bin(c, Bin::And, sign, sign_mask);
-        let half_max = self.s.m.i32(0x7bff);
-        let saturated = self.s.m.bin(c, Bin::Or, sign, half_max);
-        self.s.m.select(c, overflow, saturated, rounded)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -5355,9 +5325,6 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        if native_fp16_enabled() {
-            return self.f16_bits_native(f, rtz);
-        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -11942,31 +11909,19 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
+        // The f32 FMad path rounds twice. Keep that rounding for f16
+        // multiply-adds, where a native half FMad can cross a tie the other way.
         if native_fp16_enabled()
             && self.mode16 == Some(0)
-            && v.omod == 0 && !v.clamp && v.abs == 0 && v.neg == 0
+            && v.omod == 0
+            && !v.clamp
+            && v.abs == 0
+            && v.neg == 0
+            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
         {
-            let op = name.strip_prefix("v_").unwrap_or(name);
-            if matches!(op, "add_f16" | "sub_f16" | "subrev_f16" | "mul_f16")
-                || matches!(op, "fma_f16" | "fmac_f16")
-            {
-                let mut args = vec![self.half_src(inst, 0)?, self.half_src(inst, 1)?];
-                if op == "fmac_f16" {
-                    let Some(Operand::Vector { reg, .. }) = v.dst else {
-                        return Err("an accumulator");
-                    };
-                    let mut acc = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                    if v.opsel >> 3 & 1 != 0 {
-                        let k16 = self.s.m.i32(16);
-                        acc = self.s.m.bin(c, Bin::LShr, acc, k16);
-                    }
-                    args.push(acc);
-                } else if op == "fma_f16" {
-                    args.push(self.half_src(inst, 2)?);
-                }
-                let result = self.native_half_op(op, &args);
-                return self.write_half(inst, result, guard);
-            }
+            let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
+            let result = self.native_half_bin(&name[2..], a, b);
+            return self.write_half(inst, result, guard);
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -12261,9 +12216,12 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
-        let native = native_fp16_enabled() && self.mode16 == Some(0) && !v.clamp
-            && v.neg == 0 && v.neg_hi == 0
-            && matches!(op, "add_f16" | "mul_f16" | "fma_f16");
+        let native = native_fp16_enabled()
+            && self.mode16 == Some(0)
+            && !v.clamp
+            && v.neg == 0
+            && v.neg_hi == 0
+            && matches!(op, "add_f16" | "mul_f16");
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
@@ -12283,7 +12241,7 @@ impl<'a> Lower<'a> {
                 }
             }
             let r = if native {
-                self.native_half_op(op, &xs)
+                self.native_half_bin(op, xs[0], xs[1])
             } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
@@ -16235,15 +16193,14 @@ mod int_image_load_tests {
     }
 
     #[test]
-    fn native_fp16_conversion_and_fma_declare_low_precision() {
+    fn native_fp16_add_declares_low_precision() {
         fn feature_enabled(dxil: &[u8]) -> bool {
             let container = crate::dxbc::Container::parse(dxil).unwrap();
             let features = container.part(crate::dxbc::FourCC(*b"SFI0")).unwrap();
             u64::from_le_bytes(features.data.try_into().unwrap()) & 0x4_0000 != 0
         }
 
-        let mut body = vec![vop1(0x00a, 6, 261)];
-        body.extend_from_slice(&vop3(0x34b, 0, 262, 262, 262));
+        let body = [vop1(0x00a, 6, 261), vop2(0x32, 0, 6, 262)];
         for (wave64, host_wave32) in [(false, true), (true, true), (true, false)] {
             let emit = || emit_image_load_cs_for_wave(image_load_2d(5, 1, 16, 1), &body, wave64);
             let old_wave = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
@@ -16256,7 +16213,6 @@ mod int_image_load_tests {
 
             assert!(!feature_enabled(&software));
             assert!(feature_enabled(&hardware));
-            assert!(dxil_names(&hardware).iter().any(|name| name == "dx.op.tertiary.f16"));
 
             #[cfg(windows)]
             if let Some(path) = std::env::var_os("LARP_DXIL") {

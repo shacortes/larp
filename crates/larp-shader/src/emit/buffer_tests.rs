@@ -140,6 +140,11 @@ mod gpu {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
+    /// VOP2 with a VGPR for source 1.
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1ff)
+    }
+
     /// MUBUF `buffer_store_dword vdata, off, s[srsrc:srsrc+3], 0 offset:byte_off`.
     const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
         [
@@ -1879,5 +1884,52 @@ mod gpu {
             }
         }
         assert!(saw_own_positive, "expected at least one wave64>32 on wave32-host case to run own_bits::find");
+    }
+
+    fn build_native_fp16_cs(body: &[u32]) -> HostShader {
+        let old = lower::TEST_NATIVE_FP16.replace(Some(true));
+        let shader = build_valu_cs(body);
+        lower::TEST_NATIVE_FP16.set(old);
+        shader
+    }
+
+    #[test]
+    fn native_fp16_keeps_f32_multiply_add_rounding() {
+        // 1.5 x (1 + 2^-10) - 2^-24 lies below a half-precision midpoint.
+        // FP32 rounds it to the midpoint, so the second round picks 0x3e02.
+        let input = [[0x3e00_3e00, 0x3c01_3c01, 0x8001_8001, 0]];
+        let programs: [(&[u32], u32); 3] = [
+            // v_mov_b32 v0, v3; v_fmac_f16 v0, v1, v2
+            (&[vop1(1, 0, vgpr(3)), vop2(0x36, 0, 2, vgpr(1))], 0x8001_3e02),
+            // v_fma_f16 v0, v1, v2, v3
+            (&[0xd74b_0000, 0x040e_0501], 0x0000_3e02),
+            // v_pk_fma_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1]
+            (&[0xcc0e_4000, 0x1c0e_0501], 0x3e02_3e02),
+        ];
+        for (body, expected) in programs {
+            let shader = build_native_fp16_cs(body);
+            run_cases(&shader, &input, |backend, _, result| {
+                assert_eq!(result, expected, "{backend}, {body:08x?}");
+            });
+        }
+    }
+
+    #[test]
+    fn native_fp16_keeps_conversion_rounding_and_nan_bits() {
+        let nearest = build_native_fp16_cs(&[vop1(0x00a, 0, vgpr(1))]);
+        let toward_zero = build_native_fp16_cs(&[vop2(0x2f, 0, 2, vgpr(1))]);
+        // The shaders read the first two words. The last two carry the expected
+        // nearest-even result and the expected packed toward-zero result.
+        let cases = [
+            [0x3f80_1800, 0xbf80_1800, 0x3c01, 0xbc00_3c00],
+            [0x3300_d959, 0xb300_d959, 0x0001, 0x8000_0000],
+            [0x477f_f000, 0xc77f_f000, 0x7c00, 0xfbff_7bff],
+            [0x7f80_0001, 0xffc0_1234, 0x7e00, 0xfe00_7e00],
+        ];
+        for (shader, expected) in [(&nearest, 2), (&toward_zero, 3)] {
+            run_cases(shader, &cases, |backend, case, result| {
+                assert_eq!(result, case[expected], "{backend}, {case:08x?}");
+            });
+        }
     }
 }
