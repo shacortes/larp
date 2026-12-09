@@ -1,0 +1,63 @@
+intel: compile shaders with ray queries with brw instead of jay
+
+On Xe2 (Battlemage) with Mesa main at e7371b0711b, compute shaders that use
+inline ray queries and require a subgroup size of 32 (D3D12 [WaveSize(32)]
+through vkd3d-proton) hang the GPU when compiled by jay: the xe driver logs
+"Engine reset: engine_class=rcs" / "Timedout job" after the 10 s job timeout
+and the device is lost. Upstream still lists SIMD32 ray queries as failing in
+jay (5233651bf09 "jay: partially fix simd32 ray query").
+
+Keep jay for everything else and select brw for any shader that has ray
+queries. The check gives the same answer before and after
+brw_nir_lower_ray_queries.
+
+Tested with larp (GTA VI, host ray tracing on) on an Arc Pro B70.
+
+Generated-by: LLM
+---
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -329,7 +329,42 @@
+    /* For using nir_shader_bisect.py with toggling jay/brw: */
+    // return nir_shader_bisect_select(nir);
+ 
+-   return intel_use_jay_for_stage(devinfo, nir->info.stage);
++   if (!intel_use_jay_for_stage(devinfo, nir->info.stage))
++      return false;
++
++   /* Shaders with ray queries hang the GPU when compiled by jay at SIMD32
++    * (a required subgroup size of 32): compile them with brw. The check has
++    * to give the same answer before and after brw_nir_lower_ray_queries, so
++    * it looks for the query variables, the rq_* intrinsics and the
++    * synchronous trace ray they are lowered to.
++    */
++   if (nir->info.ray_queries > 0)
++      return false;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            switch (intrin->intrinsic) {
++            case nir_intrinsic_rq_initialize:
++            case nir_intrinsic_rq_proceed:
++            case nir_intrinsic_load_ray_query_global_intel:
++               return false;
++            case nir_intrinsic_trace_ray_intel:
++               if (nir_intrinsic_synchronous(intrin))
++                  return false;
++               break;
++            default:
++               break;
++            }
++         }
++      }
++   }
++
++   return true;
+ }
+ 
+ void
