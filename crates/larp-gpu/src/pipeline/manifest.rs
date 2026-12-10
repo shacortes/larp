@@ -478,6 +478,8 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
+    // `LARP_MERGE_LOADS`: as the shader cache hashes it.
+    hash.update(&[u8::from(larp_shader::emit::merge_loads())]);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(larp_shader::emit::native_fp16_enabled())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());

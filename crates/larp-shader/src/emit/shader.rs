@@ -817,8 +817,17 @@ impl Shader {
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // `LARP_MERGE_LOADS`: single-dword raw loads next to each other as
+        // one (`bitcode/wide.rs`), over the cleaned-up module, where a
+        // handle or an offset made twice is one value; the clean-up again
+        // then drops what only the merged loads read.
         if passes != 0 {
             self.m.optimise(passes);
+        }
+        if super::merge_loads() && self.m.widen_loads() && passes != 0 {
+            self.m.optimise(passes);
+        }
+        if passes != 0 {
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

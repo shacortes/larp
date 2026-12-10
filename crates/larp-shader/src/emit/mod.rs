@@ -211,6 +211,35 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
     parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`merge_loads`] whatever the environment says.
+    static TEST_MERGE_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets [`merge_loads`] for this thread's tests; gives what was set before.
+#[cfg(test)]
+pub(crate) fn set_test_merge_loads(on: Option<bool>) -> Option<bool> {
+    TEST_MERGE_LOADS.replace(on)
+}
+
+/// `LARP_MERGE_LOADS=1`: the single-dword raw buffer loads of a block that
+/// read dwords next to each other through one handle are written as one
+/// load of up to four dwords, where the bytes read are provably the same
+/// (`bitcode/wide.rs`). Off unless asked for: the module is then as it was
+/// without the switch.
+///
+/// Part of the translation: the shader cache keys on it (`larp-gpu`'s
+/// does, and by [`crate::SWITCHES`]).
+pub fn merge_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MERGE_LOADS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MERGE_LOADS").as_deref().map(str::trim) == Ok("1"))
+}
+
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
