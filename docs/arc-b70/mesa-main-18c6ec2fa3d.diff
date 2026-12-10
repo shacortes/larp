@@ -1,0 +1,100 @@
+diff --git a/src/intel/dev/intel_debug.c b/src/intel/dev/intel_debug.c
+index e8fce6aad28..d9c832cff55 100644
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -358,7 +358,42 @@ intel_use_jay(const struct intel_device_info *devinfo, nir_shader *nir)
+    /* For using nir_shader_bisect.py with toggling jay/brw: */
+    // return nir_shader_bisect_select(nir);
+ 
+-   return intel_use_jay_for_stage(devinfo, nir->info.stage);
++   if (!intel_use_jay_for_stage(devinfo, nir->info.stage))
++      return false;
++
++   /* Shaders with ray queries hang the GPU when compiled by jay at SIMD32
++    * (a required subgroup size of 32): compile them with brw. The check has
++    * to give the same answer before and after brw_nir_lower_ray_queries, so
++    * it looks for the query variables, the rq_* intrinsics and the
++    * synchronous trace ray they are lowered to.
++    */
++   if (nir->info.ray_queries > 0)
++      return false;
++
++   nir_foreach_function_impl(impl, nir) {
++      nir_foreach_block(block, impl) {
++         nir_foreach_instr(instr, block) {
++            if (instr->type != nir_instr_type_intrinsic)
++               continue;
++
++            nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++            switch (intrin->intrinsic) {
++            case nir_intrinsic_rq_initialize:
++            case nir_intrinsic_rq_proceed:
++            case nir_intrinsic_load_ray_query_global_intel:
++               return false;
++            case nir_intrinsic_trace_ray_intel:
++               if (nir_intrinsic_synchronous(intrin))
++                  return false;
++               break;
++            default:
++               break;
++            }
++         }
++      }
++   }
++
++   return true;
+ }
+ 
+ void
+diff --git a/src/intel/vulkan/anv_blorp.c b/src/intel/vulkan/anv_blorp.c
+index 5c271fb202d..309e0711aff 100644
+--- a/src/intel/vulkan/anv_blorp.c
++++ b/src/intel/vulkan/anv_blorp.c
+@@ -1453,7 +1453,11 @@ anv_cmd_buffer_fill_area(struct anv_cmd_buffer *cmd_buffer,
+       .surf = &isl_surf,
+    };
+ 
+-   do {
++   /* A zero-size fill must not reach isl_surf_from_mem(): with 0 bytes
++    * get_2d_array_extent() finds no extent and, as its UNREACHABLE() is
++    * __builtin_unreachable() in release builds, never returns.
++    */
++   while (size != 0) {
+       isl_surf_from_mem(&cmd_buffer->device->isl_dev, &isl_surf,
+                         surf.addr.offset, size, ISL_TILING_LINEAR);
+ 
+@@ -1465,7 +1469,7 @@ anv_cmd_buffer_fill_area(struct anv_cmd_buffer *cmd_buffer,
+ 
+       size -= isl_surf.size_B;
+       surf.addr.offset += isl_surf.size_B;
+-   } while (size != 0);
++   }
+ 
+    anv_blorp_batch_finish(&batch);
+ }
+diff --git a/src/intel/vulkan_hasvk/anv_blorp.c b/src/intel/vulkan_hasvk/anv_blorp.c
+index f5da15da07a..c574bd6da66 100644
+--- a/src/intel/vulkan_hasvk/anv_blorp.c
++++ b/src/intel/vulkan_hasvk/anv_blorp.c
+@@ -924,7 +924,11 @@ void anv_CmdFillBuffer(
+       .surf = &isl_surf,
+    };
+ 
+-   do {
++   /* A zero-size fill must not reach isl_surf_from_mem(): with 0 bytes
++    * get_2d_array_extent() finds no extent and, as its UNREACHABLE() is
++    * __builtin_unreachable() in release builds, never returns.
++    */
++   while (fillSize != 0) {
+       isl_surf_from_mem(&cmd_buffer->device->isl_dev, &isl_surf,
+                         surf.addr.offset, fillSize, ISL_TILING_LINEAR);
+ 
+@@ -936,7 +940,7 @@ void anv_CmdFillBuffer(
+ 
+       fillSize -= isl_surf.size_B;
+       surf.addr.offset += isl_surf.size_B;
+-   } while (fillSize != 0);
++   }
+ 
+    anv_blorp_batch_finish(&batch);
+ 
