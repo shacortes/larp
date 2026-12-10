@@ -73,6 +73,9 @@ The render engine is about 99% busy. Clock is 2.8 GHz (RP0, the maximum) at 181 
 | RT off (`nodxr`) | 21–24 fps (only +4) | ❌ (interiors go black) |
 | All game quality settings to low | +1 fps; the picture barely changes | ❌ |
 | Fewer draws (draw-distance settings) | +0.5–1.5 | ❌ |
+| `INTEL_SIMD_DEBUG=cs16` / `cs32` (forced compute SIMD width, fresh caches) | 19.9 / 21.0, no gain | ❌ |
+| vkd3d-proton 3.2 `no_descriptor_heap` (old descriptor-buffer path) | 20.8, no gain | ❌ |
+| vkd3d-proton 3.2 `no_default_heap_robustness` | 20.7, no gain | ❌ |
 | `INTEL_DEBUG=no-jay` globally | infeasible: 88k pipelines, 46 GB RAM, compile stalls | ❌ |
 
 For reference, with upscaling (frame generation off): XeSS quality gives about 27–28 fps, performance about 30–32, and ultra performance about 34–36. The fixed floor caps upscaling as well.
