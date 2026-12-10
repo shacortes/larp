@@ -467,8 +467,17 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 
 /// The compute split (`crate::queues::split_on`): since the last report,
 /// the pieces cut out of the title's graphics lists and the dispatches
-/// they hold, for the log line ([`split_log`]).
-static SPLIT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// they hold, and the submissions that held pieces and the segments they
+/// were sent in ([`split_segmented`]), for the log line ([`split_log`]).
+static SPLIT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A submission holding pieces of the compute split was sent in `segments`
+/// segments, each a submission and a flight of its own
+/// (`crate::host::Host::execute_late`): counted for [`split_log`].
+pub(crate) fn split_segmented(segments: usize) {
+    SPLIT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SPLIT[3].fetch_add(segments as u64, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// What ends a dispatch stretch of the compute split ([`split_break`]),
 /// each counted apart for the log line ([`ENDED`]).
@@ -762,6 +771,8 @@ pub(crate) fn split_log(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let pieces = SPLIT[0].swap(0, Relaxed);
     let dispatches = SPLIT[1].swap(0, Relaxed);
+    let segmented = SPLIT[2].swap(0, Relaxed);
+    let segments = SPLIT[3].swap(0, Relaxed);
     let ended: Vec<[u64; 3]> = ENDED.iter().map(|e| e.each_ref().map(|c| c.swap(0, Relaxed))).collect();
     if pieces == 0 && dispatches == 0 && ended.iter().all(|e| e[0] == 0) {
         return;
@@ -781,10 +792,14 @@ pub(crate) fn split_log(frames: f64) {
         .collect();
     tracing::info!(
         "the compute split (LARP_COMPUTE_SPLIT), per frame over {frames:.0} frames: {:.1} pieces cut, \
-         {:.1} dispatches on the compute queue; the dispatch stretches of {ENDED_FROM} or more that ended, \
-         by what ended them (stretches / dispatches in them / of them cut into a piece, at {} or more): {}",
+         {:.1} dispatches in them, run on the {} queue; {:.1} submissions held pieces, sent in {:.1} \
+         segments; the dispatch stretches of {ENDED_FROM} or more that ended, by what ended them \
+         (stretches / dispatches in them / of them cut into a piece, at {} or more): {}",
         pieces as f64 / frames,
         dispatches as f64 / frames,
+        crate::queues::name(crate::queues::split_piece_queue()),
+        segmented as f64 / frames,
+        segments as f64 / frames,
         crate::queues::split_n(),
         if by.is_empty() { "none".to_owned() } else { by.join("; ") },
     );

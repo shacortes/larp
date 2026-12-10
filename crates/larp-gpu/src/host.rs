@@ -3199,7 +3199,7 @@ fn create() -> windows::core::Result<Host> {
             // compute kind and run on this queue (`crate::queues::split_on`):
             // the CCS engine on Xe2. With the split off it takes the host
             // lists as they are made, all direct.
-            Type: if crate::queues::split_configured() {
+            Type: if crate::queues::split_on_compute_queue() {
                 D3D12_COMMAND_LIST_TYPE_COMPUTE
             } else {
                 crate::queues::COMPUTE_TYPE
@@ -3654,8 +3654,9 @@ const LEASE_BEHIND: usize = 2;
 /// made by `prelude_list(false)`): a list reset on an allocator of another
 /// kind is refused (E_INVALIDARG) — what stopped LARP_COMPUTE_SPLIT_N=5 at
 /// the world's load.
-fn side_kind(piece: bool, side: usize) -> usize {
-    if piece && side != LEASE_BEHIND { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+/// `piece_kind`: the pieces' kind (`crate::queues::split_piece_kind`).
+fn side_kind(piece: bool, side: usize, piece_kind: usize) -> usize {
+    if piece && side != LEASE_BEHIND { piece_kind } else { crate::allocators::DIRECT }
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -6046,11 +6047,14 @@ mod split_segment_tests {
     /// prelude; its list of copies back is direct, on a direct allocator.
     #[test]
     fn a_pieces_list_behind_opens_on_a_direct_allocator() {
-        assert_eq!(side_kind(true, LEASE_LIST), crate::allocators::COMPUTE);
-        assert_eq!(side_kind(true, LEASE_PRELUDE), crate::allocators::COMPUTE);
-        assert_eq!(side_kind(true, LEASE_BEHIND), crate::allocators::DIRECT);
+        use crate::allocators::{COMPUTE, DIRECT};
+        assert_eq!(side_kind(true, LEASE_LIST, COMPUTE), COMPUTE);
+        assert_eq!(side_kind(true, LEASE_PRELUDE, COMPUTE), COMPUTE);
+        assert_eq!(side_kind(true, LEASE_BEHIND, COMPUTE), DIRECT);
         for side in [LEASE_LIST, LEASE_PRELUDE, LEASE_BEHIND] {
-            assert_eq!(side_kind(false, side), crate::allocators::DIRECT);
+            assert_eq!(side_kind(false, side, COMPUTE), DIRECT);
+            // LARP_COMPUTE_SPLIT_QUEUE=graphics: the pieces are direct.
+            assert_eq!(side_kind(true, side, DIRECT), DIRECT);
         }
     }
 }
@@ -8048,7 +8052,7 @@ impl Host {
     /// ([`HostList::piece`]): `None` without a host GPU. The lists are
     /// counted as any of ours.
     pub(crate) fn new_piece_list(&self) -> Option<HostList> {
-        match self.counted_list_of(true, crate::allocators::COMPUTE, true) {
+        match self.counted_list_of(true, crate::queues::split_piece_kind(), true) {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "the compute split: no compute list for a piece; the dispatches stay on the graphics queue");
@@ -8138,7 +8142,7 @@ impl Host {
     #[track_caller]
     fn prelude_list(&self, piece: bool) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list(if piece { crate::allocators::COMPUTE } else { crate::allocators::DIRECT })
+        self.closed_list(if piece { crate::queues::split_piece_kind() } else { crate::allocators::DIRECT })
     }
 
     /// A host list, open on one of this thread's allocators or closed on
@@ -10959,10 +10963,11 @@ impl Host {
             split_segments(order.iter().map(|&i| (i, lists[i].host().piece, lists[i].host().behind_pieces)))
                 .into_iter()
                 .map(|(piece, marked, positions)| {
-                    (if piece { crate::queues::COMPUTE } else { crate::queues::GRAPHICS }, piece, marked, positions)
+                    let of = if piece { crate::queues::split_piece_queue() } else { crate::queues::GRAPHICS };
+                    (of, piece, marked, positions)
                 })
                 .collect()
-        } else if queue == crate::queues::COMPUTE && crate::queues::split_configured() {
+        } else if queue == crate::queues::COMPUTE && crate::queues::split_on_compute_queue() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -10991,6 +10996,9 @@ impl Host {
         let mut graphics = after[crate::queues::GRAPHICS];
         let mut compute = after[crate::queues::COMPUTE];
         let n = segments.len();
+        if segments.iter().any(|(_, piece, _, _)| *piece) {
+            crate::list::split_segmented(n);
+        }
         let mut most = false;
         // The copies back the pieces' lists ask for (`crate::copyback`),
         // taken at each piece's segment and recorded behind the next
@@ -12373,7 +12381,7 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        let kind = side_kind(self.piece, side);
+        let kind = side_kind(self.piece, side, crate::queues::split_piece_kind());
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {

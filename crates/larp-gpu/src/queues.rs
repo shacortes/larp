@@ -110,12 +110,43 @@ pub(crate) fn split_configured() -> bool {
             tracing::info!(
                 n = split_n(),
                 consumer = split_wait_consumer(),
+                queue = name(split_piece_queue()),
                 "host queues: the compute split is on (LARP_COMPUTE_SPLIT=1, an Intel adapter); a stretch of n \
-                 dispatches is cut to the compute queue"
+                 dispatches is cut to lists of its own, run on `queue`"
             );
         }
         on
     })
+}
+
+/// `LARP_COMPUTE_SPLIT_QUEUE=graphics`: the split's pieces are cut, replayed
+/// and submitted as segments of their own exactly as with the split on,
+/// but recorded on direct lists and run on the graphics queue in their
+/// place — no compute queue, no fence between the queues. An experiment for
+/// issue #1: against the split off it costs what the segmentation itself
+/// costs (the extra submissions, lists and state replays); against the
+/// split on the compute queue, what the second engine and the waits
+/// between the queues cost. Unset (or anything else): the compute queue.
+pub(crate) fn split_piece_queue() -> usize {
+    static QUEUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *QUEUE.get_or_init(|| parse_split_queue(std::env::var("LARP_COMPUTE_SPLIT_QUEUE").ok().as_deref()))
+}
+
+fn parse_split_queue(value: Option<&str>) -> usize {
+    if value.is_some_and(|v| v.trim() == "graphics") { GRAPHICS } else { COMPUTE }
+}
+
+/// Whether the split makes the compute host queue a queue of the compute
+/// kind ([`split_configured`], its pieces run there, [`split_piece_queue`]).
+pub(crate) fn split_on_compute_queue() -> bool {
+    split_configured() && split_piece_queue() == COMPUTE
+}
+
+/// The allocator kind of the split's pieces (`crate::allocators`): of the
+/// compute kind where they run on the compute queue, direct where they run
+/// on the graphics queue ([`split_piece_queue`]).
+pub(crate) fn split_piece_kind() -> usize {
+    if split_piece_queue() == COMPUTE { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
 }
 
 /// Whether the title asked for something the split cannot give its
@@ -533,7 +564,15 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_one_queue, parse_split_n, parse_split_wait};
+    use super::{COMPUTE, GRAPHICS, parse_one_queue, parse_split_n, parse_split_queue, parse_split_wait};
+
+    #[test]
+    fn the_split_pieces_run_on_the_compute_queue_unless_asked_for_the_graphics_one() {
+        assert_eq!(parse_split_queue(None), COMPUTE);
+        assert_eq!(parse_split_queue(Some(" graphics ")), GRAPHICS);
+        assert_eq!(parse_split_queue(Some("compute")), COMPUTE);
+        assert_eq!(parse_split_queue(Some("nonsense")), COMPUTE);
+    }
 
     #[test]
     fn the_split_stretch_threshold_defaults_to_twenty_and_parses() {
