@@ -1073,6 +1073,30 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     record(&list.list7, &[EXPOSURE_WAIT], &[]);
 }
 
+/// What the title's barrier groups hold that a list of the compute kind
+/// cannot record, the bits of [`crate::cardzones`]'s `counted_title_barrier`
+/// ([`title_groups`]'s classification, recorded nowhere): for the compute
+/// split's stretch tracking (`crate::list::split_barrier`). The groups are
+/// read and nothing recorded.
+pub(crate) fn asks(count: u32, groups: *const u8) -> u8 {
+    thread_local! {
+        static READ: std::cell::RefCell<Read> = Default::default();
+    }
+    READ.with_borrow_mut(|read| {
+        self::read(count, groups, read);
+        let mut asks = 0u8;
+        if read.kept.iter().any(|g| g.sync.iter().any(|s| s & SYNC_DIRECT_ONLY != 0)) {
+            asks |= 1;
+        }
+        for t in &read.textures {
+            for layout in t.layout {
+                asks |= layout_asks(layout);
+            }
+        }
+        asks
+    })
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {

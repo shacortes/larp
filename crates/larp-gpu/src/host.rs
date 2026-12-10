@@ -3195,7 +3195,11 @@ fn create() -> windows::core::Result<Host> {
             })?,
         };
         let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
+            // The compute split's pieces are recorded on lists of the
+            // compute kind and run on this queue (`crate::queues::split_on`):
+            // the CCS engine on Xe2. With the split off it takes the host
+            // lists as they are made, all direct.
+            Type: if crate::queues::split_on() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { crate::queues::COMPUTE_TYPE },
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -3475,6 +3479,12 @@ const HELD_LATELY: usize = 8;
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// A compute-split piece (`crate::queues::split_on`): a list of the
+    /// compute kind, cut out of a title graphics list's recording, run on
+    /// the compute host queue. Its state replay emits nothing of the
+    /// graphics stages (`crate::draw::State::replay_compute`), and its
+    /// prelude is made of its own kind (`Host::prelude_list`).
+    pub(crate) piece: bool,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
@@ -7915,6 +7925,19 @@ impl Host {
         self.counted_list(true)
     }
 
+    /// A new compute-split piece, open for recording of the compute kind
+    /// ([`HostList::piece`]): `None` without a host GPU. The lists are
+    /// counted as any of ours.
+    pub(crate) fn new_piece_list(&self) -> Option<HostList> {
+        match self.counted_list_of(true, crate::allocators::COMPUTE, true) {
+            Ok(list) => Some(list),
+            Err(e) => {
+                tracing::warn!(error = %e, "the compute split: no compute list for a piece; the dispatches stay on the graphics queue");
+                None
+            }
+        }
+    }
+
     /// A new list, closed and on no allocator, as one given back is
     /// ([`HostList::release`]): [`HostList::reset`] opens it.
     #[track_caller]
@@ -7924,12 +7947,17 @@ impl Host {
 
     #[track_caller]
     fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
-        crate::made::at("host list", 0);
+        self.counted_list_of(open, crate::allocators::DIRECT, false)
+    }
+
+    #[track_caller]
+    fn counted_list_of(&self, open: bool, kind: usize, piece: bool) -> windows::core::Result<HostList> {
+        crate::made::at(if piece { "compute piece" } else { "host list" }, 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list(open);
+        let list = self.make_list_of(open, kind, piece);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -7989,20 +8017,21 @@ impl Host {
     /// [`Host::closed_list`] for a host list's prelude or list behind,
     /// counted as a prelude ([`LISTS`]).
     #[track_caller]
-    fn prelude_list(&self) -> Option<ID3D12GraphicsCommandList> {
+    fn prelude_list(&self, piece: bool) -> Option<ID3D12GraphicsCommandList> {
         LISTS[1].fetch_add(1, Ordering::Relaxed);
-        self.closed_list(crate::allocators::DIRECT)
+        self.closed_list(if piece { crate::allocators::COMPUTE } else { crate::allocators::DIRECT })
     }
 
     /// A host list, open on one of this thread's allocators or closed on
-    /// none.
-    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
+    /// none, of `kind` and a compute-split `piece` if of the compute kind
+    /// ([`HostList::piece`]).
+    fn make_list_of(&self, open: bool, kind: usize, piece: bool) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
         let (lease, list) = if open {
-            let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+            let (lease, list) = crate::allocators::create(kind, &self.device)?;
             (Some(lease), list)
         } else {
-            (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+            (None, crate::allocators::closed_list(kind, &self.device)?)
         };
         {
             let prelude = OnceLock::new();
@@ -8011,6 +8040,7 @@ impl Host {
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
                 list,
+                piece,
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
@@ -10774,60 +10804,123 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         }
+        // The segments the runs are cut into, each a queue and the
+        // positions of `order` it runs ([`crate::list`]): one of the
+        // graphics queue without the compute split; with it on, the
+        // compute-split pieces are their own segments on the compute host
+        // queue and the runs between them the graphics queue's, in the
+        // order they were recorded. A piece is submitted as its own
+        // flight, and the segment behind it is told the piece's fence as
+        // the title's compute-queue wait would ([`Host::compute_lists`]
+        // orders the piece behind the direct segment before it, told its
+        // fence): the runs are ordered as they were recorded, and what
+        // comes later orders against every segment's flight as it does
+        // against any flight, which is where the piece's overlap with the
+        // title's draws comes from. The title's own compute-queue
+        // submissions, all recorded on direct lists, cannot run on the
+        // compute host queue while the split makes it a real compute
+        // queue: they run on the graphics queue in order, the split stops
+        // cutting pieces, and this is warned of once (`split_off`).
+        let segments: Vec<(usize, Vec<usize>)> = if queue == crate::queues::GRAPHICS
+            && crate::queues::split_on()
+            && order.iter().any(|&i| lists[i].host().piece)
+        {
+            let mut segments: Vec<(usize, Vec<usize>)> = Vec::new();
+            for &i in &order {
+                let of = if lists[i].host().piece { crate::queues::COMPUTE } else { crate::queues::GRAPHICS };
+                match segments.last_mut() {
+                    Some((of_runs, positions)) if *of_runs == of => positions.push(i),
+                    _ => segments.push((of, vec![i])),
+                }
+            }
+            segments
+        } else if queue == crate::queues::COMPUTE && crate::queues::split_on() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "the compute split: the title submits on its compute queue, whose lists are recorded on                      direct ones; they run on the graphics queue in order, and no more pieces are cut                      (LARP_COMPUTE_SPLIT)"
+                );
+            });
+            crate::queues::split_off();
+            vec![(crate::queues::GRAPHICS, order.clone())]
+        } else {
+            vec![(queue, order.clone())]
+        };
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
-        let sent = {
-            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after)
-        };
-        let Some((submitted, sent)) = sent else {
-            // (Not reached: a submission sent ahead always comes back.)
-            crate::list::recycle(lists, &order);
-            return;
-        };
-        let most = {
-            let mut line = line();
-            let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
+        // Each segment takes its lists as it submits them; what a
+        // submission could not take is given back unrun.
+        let mut lists: Vec<Option<crate::list::Detached>> = lists.into_iter().map(Some).collect();
+        let mut after = after;
+        let mut most = false;
+        for (_, (queue, positions)) in segments.into_iter().enumerate() {
+            let sent = {
+                let runs: Vec<&HostList> = positions
                     .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
-            in_air_changed(written, by_copy);
-            *flying += order.len();
-            items.push(Late::Run(Flight {
-                number: sent.number,
-                queue: sent.queue,
-                fence: sent.fence,
-                lists,
-                order,
-                card: sent.card,
-                back: sent.back,
-                closed: sent.closed,
-                backs: sent.backs,
-                touch: sent.touch,
-                layers: sent.layers,
-                sent_at: sent.sent_at,
-            }));
-            items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
-        };
-        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    .map(|&i| lists[i].as_ref().map(|d| d.host()).expect("a list of the segment"))
+                    .collect();
+                self.submit(&runs, true, false, queue, after)
+            };
+            let Some((submitted, sent)) = sent else {
+                // (Not reached: a submission sent ahead always comes back.)
+                crate::list::recycle(lists.into_iter().flatten().collect(), &[]);
+                return;
+            };
+            let taken: Vec<crate::list::Detached> =
+                positions.into_iter().map(|i| lists[i].take().expect("a list of the segment")).collect();
+            let order: Vec<usize> = (0..taken.len()).collect();
+            most |= {
+                let mut line = line();
+                let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+                join_ranges(
+                    written,
+                    sent.back
+                        .iter()
+                        .flat_map(|(_, ranges)| ranges.iter().copied())
+                        .chain(sent.backs.iter().copied())
+                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                );
+                join_copy_ranges(
+                    by_copy,
+                    sent.back
+                        .iter()
+                        .flat_map(|(shadow, ranges)| {
+                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                            ranges.iter().map(move |&(a, b)| (owner, a, b))
+                        })
+                        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+                        .chain(closed_in_line(&sent.closed)),
+                );
+                in_air_changed(written, by_copy);
+                *flying += order.len();
+                items.push(Late::Run(Flight {
+                    number: sent.number,
+                    queue: sent.queue,
+                    fence: sent.fence,
+                    lists: taken,
+                    order,
+                    card: sent.card,
+                    back: sent.back,
+                    closed: sent.closed,
+                    backs: sent.backs,
+                    touch: sent.touch,
+                    layers: sent.layers,
+                    sent_at: sent.sent_at,
+                }));
+                items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+                *flying >= LATE_MOST
+            };
+            LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            // The segment behind goes behind this one's fence, as the
+            // title's own waits would order it; a piece behind the direct
+            // segment before it, the direct rest behind the piece. (The
+            // next segment's submission takes the lock again; whatever
+            // slips in between is ordered against both flights by the
+            // line, as anything later is.)
+            after[queue] = after[queue].max(sent.fence);
+            drop(submitted);
+        }
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
@@ -10839,7 +10932,6 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
     }
 
     /// Runs `list`, a closed list of frame generation's
@@ -12094,7 +12186,10 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
+        // A compute-split piece is of the compute kind: it opens on an
+        // allocator of its own (`crate::queues::split_on`).
+        let kind = if self.piece { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
+        let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
@@ -12447,7 +12542,11 @@ impl HostList {
         if fills.is_empty() {
             return None;
         }
-        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
+        let Some(list) = self
+            .prelude
+            .get_or_init(|| host().and_then(|h| h.prelude_list(self.piece)))
+            .as_ref()
+        else {
             fail(format_args!("no host list for a prelude"));
         };
         // SAFETY: the prelude's last submission has finished (the list's
@@ -12952,7 +13051,7 @@ impl HostList {
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
     pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
+        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list(false))).as_ref()?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
@@ -15134,6 +15233,7 @@ impl Meter {
             }
             crate::made::log(line_frames);
             crate::allocators::log(line_frames);
+            crate::list::split_log(line_frames);
             {
                 let why = [0, 1, 2, 3, 4].map(|i| {
                     crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / line_frames
