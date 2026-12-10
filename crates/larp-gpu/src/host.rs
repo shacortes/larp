@@ -14267,6 +14267,18 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// Whether the host adapter is Intel's whatever runs it: Windows' driver, or under Wine
+/// vkd3d-proton on Mesa's ANV (there the DXGI adapter's `VendorId` is the Vulkan device's
+/// `vendorID`, 0x8086 for ANV, unless Wine or DXVK is set to report another card). False
+/// before the host device is made.
+pub(crate) fn is_intel_vendor() -> bool {
+    static INTEL: OnceLock<bool> = OnceLock::new();
+    let Some(host) = host() else { return false };
+    *INTEL.get_or_init(|| {
+        host.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).is_some_and(|d| d.VendorId == 0x8086)
+    })
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
