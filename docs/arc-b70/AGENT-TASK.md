@@ -34,5 +34,4 @@ Rules:
 - Clocks and power
 - jay for ray-query shaders (GPU hang, a Mesa bug)
 - The vkd3d-proton 3.2 upgrade (already on it)
-
-Currently being measured: `INTEL_SIMD_DEBUG=cs16|cs32`, `VKD3D_CONFIG=no_descriptor_heap`, and `no_default_heap_robustness`. Results will be posted on the issue.
+- `INTEL_SIMD_DEBUG=cs16` / `cs32`, `VKD3D_CONFIG=no_descriptor_heap`, `no_default_heap_robustness`: all measured, no gain
