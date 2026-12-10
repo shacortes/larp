@@ -1,10 +1,12 @@
 # Task for a coding agent: cut larp's fixed GPU cost on Intel Arc (Xe2)
 
+> **Status (2026-12-10): concluded.** Idea 1 (async compute) was implemented (PR #2, PR #3, branch `claude-split`) and measured slower in every mode. The per-shader ideas (float fast paths, load merging) came in at noise level. See `ARC-B70-INVESTIGATION.md` for the full results.
+
 **Read first:** [`ARC-B70-INVESTIGATION.md`](../../ARC-B70-INVESTIGATION.md) at the repo root. It has the setup, the measurements and everything already tried.
 
 ## Goal
 
-GTA VI through larp on an Intel Arc Pro B70 (Xe2, Linux, vkd3d-proton 3.2 → Mesa ANV with the jay compiler) runs at **about 21 fps at native 1440p** with ray tracing on. The target is **more than 30 fps without upscaling or frame generation**. About 30 ms of the 47 ms frame does not depend on resolution. It is mostly compute: about 1,850 dispatches a frame, of which about 200 are heavy. The GPU is 99% busy at maximum clocks. The title puts all its work on the graphics queue.
+The title, through larp on an Intel Arc Pro B70 (Xe2, Linux, vkd3d-proton 3.2 → Mesa ANV with the jay compiler) runs at **about 21 fps at native 1440p** with ray tracing on. The target is **more than 30 fps without upscaling or frame generation**. About 30 ms of the 47 ms frame does not depend on resolution. It is mostly compute: about 1,850 dispatches a frame, of which about 200 are heavy. The GPU is 99% busy at maximum clocks. The title puts all its work on the graphics queue.
 
 ## What I want from you
 

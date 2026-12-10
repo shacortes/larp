@@ -1,0 +1,59 @@
+diff --git a/src/intel/compiler/brw/brw_compiler.c b/src/intel/compiler/brw/brw_compiler.c
+index 50cfc2bb53d..7dcb8a64f51 100644
+--- a/src/intel/compiler/brw/brw_compiler.c
++++ b/src/intel/compiler/brw/brw_compiler.c
+@@ -314,6 +314,9 @@ brw_get_compiler_config_value(const struct brw_compiler *compiler)
+       bits++;
+    }
+ 
++   insert_u64_bit(&config, intel_jay_ray_queries);
++   bits++;
++
+    mask = 3;
+    bits += util_bitcount64(mask);
+ 
+diff --git a/src/intel/dev/intel_debug.h b/src/intel/dev/intel_debug.h
+index 9f38457e4cc..953e09fef29 100644
+--- a/src/intel/dev/intel_debug.h
++++ b/src/intel/dev/intel_debug.h
+@@ -282,6 +282,7 @@ extern uint64_t intel_debug_flag_for_shader_stage(mesa_shader_stage stage);
+ struct intel_device_info;
+ struct nir_shader;
+ 
++extern bool intel_jay_ray_queries;
+ extern bool intel_use_jay_for_stage(const struct intel_device_info *devinfo,
+                           mesa_shader_stage stage);
+ extern bool intel_use_jay(const struct intel_device_info *devinfo,
+--- a/src/intel/dev/intel_debug.c
++++ b/src/intel/dev/intel_debug.c
+@@ -199,6 +199,7 @@
+ uint64_t intel_simd_srchash = INTEL_SRCHASH_EMPTY;
+ uint64_t intel_simd_srchash_flags = 0;
+ bool intel_force_probe_jay = false;
++bool intel_jay_ray_queries = false;
+ 
+ static void
+ process_intel_debug_variable_once(void)
+@@ -252,6 +253,12 @@
+    intel_force_probe_jay =
+       debug_get_bool_option("INTEL_I_WANT_A_BROKEN_COMPILER", false);
+ 
++   /* Debug: let jay compile shaders with ray queries again (see
++    * intel_use_jay). Part of the shader cache key.
++    */
++   intel_jay_ray_queries =
++      debug_get_bool_option("INTEL_JAY_RAY_QUERY", false);
++
+    /* If INTEL_SIMD_DEBUG doesn't specify any options for a stage, then all
+     * are allowed, except FS currently disables multipolygon modes by default.
+     */
+@@ -367,6 +374,9 @@
+     * it looks for the query variables, the rq_* intrinsics and the
+     * synchronous trace ray they are lowered to.
+     */
++   if (intel_jay_ray_queries)
++      return true;
++
+    if (nir->info.ray_queries > 0)
+       return false;
+ 

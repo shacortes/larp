@@ -1,0 +1,137 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+/* 16 non-opaque layers at z = 1..16 (4 instances x 4 quads). Each ray goes
+ * straight up +z through one triangle per layer, so the expected candidates
+ * and committed hit are known analytically and checked in the shader.
+ */
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1) buffer Stats {
+   uint err[32];      /* wrong candidate/commit data, per local invocation */
+   uint overflow[32]; /* Proceed loop exceeded max_steps */
+   uint cand[32];     /* candidates seen */
+   uint rays[32];     /* rays traced */
+   uint sgsize;
+} st;
+
+layout(push_constant) uniform PC {
+   uint seed;
+   uint iters;
+   uint max_steps; /* 0 = unbounded: a miscompile may hang the GPU */
+   uint flags;
+} pc;
+
+uint hash(uint x)
+{
+   x ^= x >> 16; x *= 0x7feb352du;
+   x ^= x >> 15; x *= 0x846ca68bu;
+   x ^= x >> 16;
+   return x;
+}
+
+void main()
+{
+   uint lane = gl_LocalInvocationIndex;
+   uint id = gl_GlobalInvocationID.x;
+   uint err = 0, ovf = 0, cands = 0, rays = 0;
+
+   for (uint i = 0; i < pc.iters; i++) {
+      uint h = hash(id * 0x9e3779b9u + i * 0x85ebca6bu + pc.seed);
+
+      /* Divergence: some lanes sit out, the rest need different step counts */
+      if ((h & 7u) == 0u)
+         continue;
+
+      uint m = 1u + ((h >> 3) % 16u);       /* layers below tmax */
+      bool confirm_mode = ((h >> 8) & 1u) != 0u;
+      uint target = 1u + ((h >> 9) % m);    /* layer to confirm */
+      float ox = 1.0 + float((h >> 13) & 0xffu) * (8.0 / 256.0);
+      float oy = -1.0 - float((h >> 21) & 0xffu) * (8.0 / 256.0);
+      vec3 org = vec3(ox, oy, 0.0);
+      vec3 dir = vec3(0.0, 0.0, 1.0);
+      float tmax = float(m) + 0.5;
+
+#ifdef TWO_QUERIES
+      /* A second live query forces the shadow ray-query stack */
+      rayQueryEXT rq2;
+      rayQueryInitializeEXT(rq2, tlas, gl_RayFlagsOpaqueEXT, 0xffu, org, 0.0,
+                            dir, tmax);
+#endif
+
+      rayQueryEXT rq;
+      rayQueryInitializeEXT(rq, tlas, gl_RayFlagsNoOpaqueEXT, 0xffu, org, 0.0,
+                            dir, tmax);
+      rays++;
+
+      uint n = 0;
+      bool over = false;
+      while (rayQueryProceedEXT(rq)) {
+         n++;
+         if (pc.max_steps != 0u && n > pc.max_steps) {
+            over = true;
+            break;
+         }
+
+         if (rayQueryGetIntersectionTypeEXT(rq, false) ==
+             gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint layer =
+               uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false)) * 4u +
+               uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false)) / 2u + 1u;
+            float t = rayQueryGetIntersectionTEXT(rq, false);
+
+            if (layer > m || abs(t - float(layer)) > 1e-3)
+               err++;
+
+            if (confirm_mode && layer == target)
+               rayQueryConfirmIntersectionEXT(rq);
+         } else {
+            err++;
+         }
+      }
+
+      cands += n;
+
+      if (over) {
+         ovf++;
+      } else if (confirm_mode) {
+         if (rayQueryGetIntersectionTypeEXT(rq, true) !=
+             gl_RayQueryCommittedIntersectionTriangleEXT ||
+             abs(rayQueryGetIntersectionTEXT(rq, true) - float(target)) > 1e-3 ||
+             n < 1u || n > m)
+            err++;
+      } else {
+         if (rayQueryGetIntersectionTypeEXT(rq, true) !=
+             gl_RayQueryCommittedIntersectionNoneEXT || n != m)
+            err++;
+      }
+
+#ifdef TWO_QUERIES
+      uint n2 = 0;
+      bool over2 = false;
+      while (rayQueryProceedEXT(rq2)) {
+         n2++;
+         if (pc.max_steps != 0u && n2 > pc.max_steps) {
+            over2 = true;
+            break;
+         }
+      }
+
+      if (over2) {
+         ovf++;
+      } else if (rayQueryGetIntersectionTypeEXT(rq2, true) !=
+                 gl_RayQueryCommittedIntersectionTriangleEXT ||
+                 abs(rayQueryGetIntersectionTEXT(rq2, true) - 1.0) > 1e-3) {
+         err++;
+      }
+#endif
+   }
+
+   atomicAdd(st.err[lane], err);
+   atomicAdd(st.overflow[lane], ovf);
+   atomicAdd(st.cand[lane], cands);
+   atomicAdd(st.rays[lane], rays);
+   st.sgsize = gl_SubgroupSize;
+}
