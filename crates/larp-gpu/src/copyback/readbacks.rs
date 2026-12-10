@@ -418,31 +418,29 @@ pub(crate) struct Back {
     frame: u64,
 }
 
-/// The ranges of readback objects the lists of `runs` declared written
-/// (`HostList::readback_writes`), joined per object generation, with one
+/// The ranges of readback objects the lists declared written (`declared`,
+/// `HostList::readback_writes` of each), joined per object generation, with one
 /// read-back buffer per object; with the check,
 /// the compares asked for at reads of objects this submission does not
 /// write.
-pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> {
+pub(super) fn copies(host: &Host, declared: Vec<Writes>, number: u64) -> Vec<Copy> {
     if !ANY.load(Ordering::Acquire) {
         return Vec::new();
     }
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
-    for run in runs {
-        for Writes { shadow, mut ranges } in run.readback_writes() {
-            let Some(rb) = shadow.readback().cloned() else { continue };
-            ranges.retain_mut(|(from, to)| {
-                *from = from.saturating_sub(rb.start);
-                *to = to.saturating_sub(rb.start).min(rb.len);
-                *from < *to
-            });
-            if ranges.is_empty() {
-                continue;
-            }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
-                None => writes.push((rb, shadow, ranges)),
-            }
+    for Writes { shadow, mut ranges } in declared {
+        let Some(rb) = shadow.readback().cloned() else { continue };
+        ranges.retain_mut(|(from, to)| {
+            *from = from.saturating_sub(rb.start);
+            *to = to.saturating_sub(rb.start).min(rb.len);
+            *from < *to
+        });
+        if ranges.is_empty() {
+            continue;
+        }
+        match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
+            Some((_, _, merged)) => merged.extend(ranges),
+            None => writes.push((rb, shadow, ranges)),
         }
     }
     if !writes.is_empty() {
@@ -508,6 +506,12 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
 /// The list holding `copies` could not be recorded.
 pub(super) fn not_recorded(copies: &[Copy]) {
     add(NO_LIST, copies.len() as u64);
+}
+
+/// `n` objects' declared writes found no list to be copied behind
+/// (`super::Asked::not_recorded`): counted as [`not_recorded`]'s.
+pub(super) fn dropped(n: usize) {
+    add(NO_LIST, n as u64);
 }
 
 /// `copies` are recorded behind the submission `last` ends, sent in

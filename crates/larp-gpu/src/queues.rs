@@ -94,17 +94,28 @@ pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE
 /// ordering (`crate::host::execute_late`'s notes). Opt-in: an experiment
 /// for issue #1, off by default.
 pub(crate) fn split_on() -> bool {
+    split_configured() && !OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`split_on`] as it was asked for when the host device was made, not
+/// changed by [`split_off`]: what the compute host queue's type and the
+/// submissions' segments go by (`crate::host`), which must hold for the
+/// pieces already recorded and for every title compute-queue submission
+/// after the split turned itself off.
+pub(crate) fn split_configured() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("LARP_COMPUTE_SPLIT").as_deref() == Ok("1") && crate::host::selected_vendor_is_intel();
         if on {
             tracing::info!(
                 n = split_n(),
-                "host queues: the compute split is on (LARP_COMPUTE_SPLIT=1, an Intel adapter); a stretch of                  n dispatches is cut to the compute queue"
+                consumer = split_wait_consumer(),
+                "host queues: the compute split is on (LARP_COMPUTE_SPLIT=1, an Intel adapter); a stretch of n \
+                 dispatches is cut to the compute queue"
             );
         }
         on
-    }) && !OFF.load(std::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 /// Whether the title asked for something the split cannot give its
@@ -522,7 +533,7 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_one_queue, parse_split_n};
+    use super::{parse_one_queue, parse_split_n, parse_split_wait};
 
     #[test]
     fn the_split_stretch_threshold_defaults_to_twenty_and_parses() {

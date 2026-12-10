@@ -3199,7 +3199,11 @@ fn create() -> windows::core::Result<Host> {
             // compute kind and run on this queue (`crate::queues::split_on`):
             // the CCS engine on Xe2. With the split off it takes the host
             // lists as they are made, all direct.
-            Type: if crate::queues::split_on() { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { crate::queues::COMPUTE_TYPE },
+            Type: if crate::queues::split_configured() {
+                D3D12_COMMAND_LIST_TYPE_COMPUTE
+            } else {
+                crate::queues::COMPUTE_TYPE
+            },
             ..Default::default()
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -3642,6 +3646,17 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 const LEASE_BEHIND: usize = 2;
+
+/// The allocator kind side `side` of a host list opens on
+/// ([`HostList::open_side`]): a compute-split piece and its prelude are of
+/// the compute kind (`crate::queues::split_on`). The list of copies back
+/// behind the lists is direct, a piece's too ([`HostList::record_behind`],
+/// made by `prelude_list(false)`): a list reset on an allocator of another
+/// kind is refused (E_INVALIDARG) — what stopped LARP_COMPUTE_SPLIT_N=5 at
+/// the world's load.
+fn side_kind(piece: bool, side: usize) -> usize {
+    if piece && side != LEASE_BEHIND { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
+}
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -5942,6 +5957,102 @@ fn across(
 /// `other`'s.
 fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
     other.iter().any(|&(from, to)| touches(ranges, from, to))
+}
+
+/// The compute split's segments of a submission (`Host::execute_late`):
+/// its runs in order, each `(position, piece, marked)` — a piece of the
+/// split's ([`HostList::piece`]), a direct part marked as the consumer of
+/// the pieces before it ([`HostList::behind_pieces`]) — cut where pieces
+/// and direct parts alternate and before each marked part: each
+/// `(piece, marked, positions)`.
+fn split_segments(runs: impl Iterator<Item = (usize, bool, bool)>) -> Vec<(bool, bool, Vec<usize>)> {
+    let mut segments: Vec<(bool, bool, Vec<usize>)> = Vec::new();
+    for (i, piece, marked) in runs {
+        match segments.last_mut() {
+            Some((of_pieces, _, positions)) if *of_pieces == piece && !marked => positions.push(i),
+            _ => segments.push((piece, marked, vec![i])),
+        }
+    }
+    segments
+}
+
+/// Whether a direct segment of the compute split waits for the pieces
+/// before it (`Host::execute_late`), and so records the copies back they
+/// asked for: in the positional mode every one; in the consumer mode
+/// (`crate::queues::split_wait_consumer`) a marked one and the
+/// submission's last.
+fn split_behind(consumer: bool, marked: bool, last: bool) -> bool {
+    !consumer || marked || last
+}
+
+#[cfg(test)]
+mod split_segment_tests {
+    use super::{LEASE_BEHIND, LEASE_LIST, LEASE_PRELUDE, side_kind, split_behind, split_segments};
+
+    /// Which direct segment carries the pieces' copies back, per segment of
+    /// `runs` ((piece, marked) each), as `Host::execute_late` decides it.
+    fn carriers(runs: &[(bool, bool)], consumer: bool) -> Vec<bool> {
+        let segments = split_segments(runs.iter().enumerate().map(|(i, &(p, m))| (i, p, m)));
+        let n = segments.len();
+        let mut owed = false;
+        segments
+            .iter()
+            .enumerate()
+            .map(|(at, &(piece, marked, _))| {
+                if piece {
+                    owed = true;
+                    false
+                } else if split_behind(consumer, marked, at + 1 == n) {
+                    std::mem::take(&mut owed)
+                } else {
+                    false
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pieces_and_direct_parts_alternate_and_a_marked_part_starts_a_segment() {
+        let runs = [
+            (false, false),
+            (false, false),
+            (true, false),
+            (true, false),
+            (false, false),
+            (false, true),
+            (false, false),
+        ];
+        let segments = split_segments(runs.iter().enumerate().map(|(i, &(p, m))| (i, p, m)));
+        assert_eq!(
+            segments,
+            [(false, false, vec![0, 1]), (true, false, vec![2, 3]), (false, false, vec![4]), (false, true, vec![5, 6])]
+        );
+    }
+
+    /// The N=5 failure: a piece's copies back were recorded behind the
+    /// piece itself. They go behind the first direct segment that waits
+    /// for it — the next one in the positional mode, the marked one or the
+    /// last in the consumer mode — and never behind a piece.
+    #[test]
+    fn a_pieces_copies_back_go_behind_the_direct_segment_that_waits_for_it() {
+        let runs = [(false, false), (true, false), (false, false), (false, true)];
+        assert_eq!(carriers(&runs, false), [false, false, true, false]);
+        assert_eq!(carriers(&runs, true), [false, false, false, true]);
+        let unmarked = [(false, false), (true, false), (false, false)];
+        assert_eq!(carriers(&unmarked, true), [false, false, true]);
+    }
+
+    /// A piece opens on an allocator of the compute kind, and so does its
+    /// prelude; its list of copies back is direct, on a direct allocator.
+    #[test]
+    fn a_pieces_list_behind_opens_on_a_direct_allocator() {
+        assert_eq!(side_kind(true, LEASE_LIST), crate::allocators::COMPUTE);
+        assert_eq!(side_kind(true, LEASE_PRELUDE), crate::allocators::COMPUTE);
+        assert_eq!(side_kind(true, LEASE_BEHIND), crate::allocators::DIRECT);
+        for side in [LEASE_LIST, LEASE_PRELUDE, LEASE_BEHIND] {
+            assert_eq!(side_kind(false, side), crate::allocators::DIRECT);
+        }
+    }
 }
 
 /// One thing in the line of what waits for the card, in order. (A few
@@ -10315,7 +10426,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
+        let _ = self.submit(runs, Some(Default::default()), false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -10835,33 +10946,35 @@ impl Host {
         // mode a marked segment is its own — the wait is placed for it,
         // and the segments before it run unordered against the pieces, as
         // the title left them.
+        // (By `split_configured`, not `split_on`: the pieces already
+        // recorded are segmented, and the title's compute-queue lists kept
+        // off the compute-kind queue, after the split turned itself off.)
+        // Each segment: its queue, whether it is made of pieces, whether it
+        // is marked, the positions of `order` it runs.
         let consumer = crate::queues::split_wait_consumer();
-        let segments: Vec<(usize, bool, Vec<usize>)> = if queue == crate::queues::GRAPHICS
-            && crate::queues::split_on()
+        let segments: Vec<(usize, bool, bool, Vec<usize>)> = if queue == crate::queues::GRAPHICS
+            && crate::queues::split_configured()
             && order.iter().any(|&i| lists[i].host().piece)
         {
-            let mut segments: Vec<(usize, bool, Vec<usize>)> = Vec::new();
-            for &i in &order {
-                let list = lists[i].host();
-                let of = if list.piece { crate::queues::COMPUTE } else { crate::queues::GRAPHICS };
-                let marked = list.behind_pieces;
-                match segments.last_mut() {
-                    Some((of_runs, _, positions)) if *of_runs == of && !marked => positions.push(i),
-                    _ => segments.push((of, marked, vec![i])),
-                }
-            }
-            segments
-        } else if queue == crate::queues::COMPUTE && crate::queues::split_on() {
+            split_segments(order.iter().map(|&i| (i, lists[i].host().piece, lists[i].host().behind_pieces)))
+                .into_iter()
+                .map(|(piece, marked, positions)| {
+                    (if piece { crate::queues::COMPUTE } else { crate::queues::GRAPHICS }, piece, marked, positions)
+                })
+                .collect()
+        } else if queue == crate::queues::COMPUTE && crate::queues::split_configured() {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
-                    "the compute split: the title submits on its compute queue, whose lists are recorded on                      direct ones; they run on the graphics queue in order, and no more pieces are cut                      (LARP_COMPUTE_SPLIT)"
+                    "the compute split: the title submits on its compute queue, whose lists are recorded on \
+                     direct ones; they run on the graphics queue in order, and no more pieces are cut \
+                     (LARP_COMPUTE_SPLIT)"
                 );
             });
             crate::queues::split_off();
-            vec![(crate::queues::GRAPHICS, false, order.clone())]
+            vec![(crate::queues::GRAPHICS, false, false, order.clone())]
         } else {
-            vec![(queue, false, order.clone())]
+            vec![(queue, false, false, order.clone())]
         };
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -10879,23 +10992,36 @@ impl Host {
         let mut compute = after[crate::queues::COMPUTE];
         let n = segments.len();
         let mut most = false;
-        for (at, (queue, marked, positions)) in segments.into_iter().enumerate() {
+        // The copies back the pieces' lists ask for (`crate::copyback`),
+        // taken at each piece's segment and recorded behind the next
+        // direct segment that waits for the pieces: a piece's segment
+        // records no list behind it (its copies take textures to a copy
+        // layout and back, which a list of the compute kind may not, and
+        // they must run once the piece has). The submission's last
+        // segment is direct and waits for every piece (a title list's
+        // recording never ends in a piece, `crate::list` `close`).
+        let mut owed = crate::copyback::Asked::default();
+        for (at, (queue, piece, marked, positions)) in segments.into_iter().enumerate() {
             let sent = {
-                // The consumer wait's modes: at the segment after the
-                // piece as recorded (nothing marked, every segment
-                // behind the pieces), or at the marked segments and the
-                // submission's last only (`crate::queues::split_wait_consumer`).
-                let behind = !consumer || marked || at + 1 == n;
-                let after = if queue == crate::queues::GRAPHICS {
-                    [graphics, if behind { compute } else { after[crate::queues::COMPUTE] }]
-                } else {
+                let behind = split_behind(consumer, marked, at + 1 == n);
+                let after = if piece {
                     [graphics, compute]
+                } else {
+                    [graphics, if behind { compute } else { after[crate::queues::COMPUTE] }]
                 };
                 let runs: Vec<&HostList> = positions
                     .iter()
                     .map(|&i| lists[i].as_ref().map(|d| d.host()).expect("a list of the segment"))
                     .collect();
-                self.submit(&runs, true, false, queue, after)
+                let back = if piece {
+                    owed.add(crate::copyback::Asked::of(&runs));
+                    None
+                } else if behind {
+                    Some(std::mem::take(&mut owed))
+                } else {
+                    Some(crate::copyback::Asked::default())
+                };
+                self.submit(&runs, back, true, false, queue, after)
             };
             let Some((submitted, sent)) = sent else {
                 // (Not reached: a submission sent ahead always comes back.)
@@ -10959,6 +11085,17 @@ impl Host {
                 compute = sent.fence;
             }
             drop(submitted);
+        }
+        if !owed.is_empty() {
+            // (Not reached while a title list's recording ends direct.)
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    "the compute split: a submission ended in a piece; the copies back its pieces asked for are \
+                     owed to the next submission (LARP_COMPUTE_SPLIT)"
+                );
+            });
+            owed.not_recorded();
         }
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
@@ -11096,10 +11233,16 @@ impl Host {
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
     /// `after` names, and what is to be done once they have run comes back
-    /// with the submission lock still held.
+    /// with the submission lock still held. `back`: the copies back
+    /// (`crate::copyback::behind`) recorded behind the lists, those `runs`
+    /// ask for and what else it holds (the compute split's pieces' before
+    /// this segment, [`Host::execute_late`]); `None` for a piece's
+    /// segment, which records none (it runs on the compute queue; its own
+    /// go behind the direct segment that waits for it).
     fn submit<'a>(
         &'a self,
         runs: &[&HostList],
+        back: Option<crate::copyback::Asked>,
         late: bool,
         own: bool,
         queue: usize,
@@ -11380,8 +11523,13 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
-        if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+        if !own
+            && let Some(owed) = back
+            && let Some(last) = runs.last()
+        {
+            let mut asked = crate::copyback::Asked::of(runs);
+            asked.add(owed);
+            if let Some(behind) = crate::copyback::behind_asked(self, last, asked, this_submission, &mut noted.moves) {
                 lists.push(Some(behind));
             }
         }
@@ -12225,9 +12373,7 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        // A compute-split piece is of the compute kind: it opens on an
-        // allocator of its own (`crate::queues::split_on`).
-        let kind = if self.piece { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
+        let kind = side_kind(self.piece, side);
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
@@ -14426,10 +14572,6 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Whether the host adapter is Intel's whatever runs it: Windows' driver, or under Wine
-/// vkd3d-proton on Mesa's ANV (there the DXGI adapter's `VendorId` is the Vulkan device's
-/// `vendorID`, 0x8086 for ANV, unless Wine or DXVK is set to report another card). False
-/// before the host device is made.
 /// The vendor id of the adapter the host device was made on, recorded while
 /// it is made, so code that runs during `create` can ask without re-entering
 /// [`host`] (whose `OnceLock` is still initialising then).
@@ -14440,6 +14582,10 @@ pub(crate) fn selected_vendor_is_intel() -> bool {
     SELECTED_VENDOR.load(std::sync::atomic::Ordering::Relaxed) == 0x8086
 }
 
+/// Whether the host adapter is Intel's whatever runs it: Windows' driver, or under Wine
+/// vkd3d-proton on Mesa's ANV (there the DXGI adapter's `VendorId` is the Vulkan device's
+/// `vendorID`, 0x8086 for ANV, unless Wine or DXVK is set to report another card). False
+/// before the host device is made.
 pub(crate) fn is_intel_vendor() -> bool {
     static INTEL: OnceLock<bool> = OnceLock::new();
     let Some(host) = host() else { return false };
@@ -19700,6 +19846,8 @@ pub(crate) mod pix_test_support {
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
         let host_list = HostList {
             list,
+            piece: false,
+            behind_pieces: false,
             list7,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),

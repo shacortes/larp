@@ -71,7 +71,6 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::host::HostList;
 use crate::resource::HostTexture;
 
 macro_rules! once {
@@ -440,23 +439,22 @@ pub(crate) fn forget(resource: usize) {
     release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
 }
 
-/// The buffers to copy behind a submission of `runs`: of each texture the
-/// runs' lists moved into a write state, and each asked for since the last
-/// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
+/// The buffers to copy behind a submission: of each texture its runs'
+/// lists moved into a write state (`wrote`, `HostList::wrote` of each),
+/// and each asked for since the last submission with a host copy already
+/// made.
+pub(super) fn written(wrote: &[(usize, Arc<HostTexture>)]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
             return work;
         }
-        for run in runs {
-            for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy));
-                }
+        for (resource, copy) in wrote {
+            if let Some(k) = kepts.by_resource.get(resource)
+                && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+            {
+                work.push((k.clone(), copy.clone()));
             }
         }
         !kepts.first.is_empty()

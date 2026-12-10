@@ -531,7 +531,9 @@ fn split_barrier(this: This, asks: u8) {
 }
 
 fn split_break_of(this: This, breaks: bool) {
-    if !crate::queues::split_on() || this.is_null() || !breaks {
+    // (By `split_configured`: a piece open when the split turned itself
+    // off still ends where it must.)
+    if !crate::queues::split_configured() || this.is_null() || !breaks {
         return;
     }
     // SAFETY: as [`split_dispatch`].
@@ -541,6 +543,17 @@ fn split_break_of(this: This, breaks: bool) {
     }
     list.split_clean = false;
     list.split_stretch = 0;
+}
+
+/// The compute split at the title's close of list `this`: a recording never
+/// ends in a piece. One that would is cut back to a direct list here
+/// ([`split_break`]), empty but for the state's replay, so that a
+/// submission's last segment is direct: it waits for every piece of the
+/// submission in either wait mode, and records the copies back the
+/// pieces asked for, which their own segments cannot
+/// (`crate::host::Host::execute_late`).
+fn split_close(this: This) {
+    split_break_of(this, true);
 }
 
 /// The compute split at a reset of the title's list: the stretch's count
@@ -1180,6 +1193,7 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    split_close(this);
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -3256,6 +3270,9 @@ mod pix_table_tests {
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
+            split_stretch: 0,
+            split_clean: false,
+            split_pending: 0,
         })
     }
 

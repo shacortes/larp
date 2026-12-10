@@ -1546,7 +1546,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod run_tests {
-    use super::{Mark, RUN_OF, compute_cut, compute_runs, run_of};
+    use super::{Mark, RUN_OF, START, compute_cut, compute_runs, run_of};
     use std::borrow::Cow;
 
     /// A mark named `name` with `dispatches` dispatches and `barriers`

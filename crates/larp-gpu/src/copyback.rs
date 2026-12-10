@@ -223,7 +223,9 @@ pub(crate) fn mapped(
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. (The submissions go by [`behind_asked`]; this
+/// is the whole of it for the tests.)
+#[cfg(test)]
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
@@ -231,10 +233,67 @@ pub(crate) fn behind(
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
+    behind_asked(host, last, Asked::of(runs), number, moved)
+}
+
+/// What the lists of some runs ask to be copied back behind them
+/// ([`behind`]), taken from the lists while they live: the textures they
+/// moved into a write state, and the readback objects' ranges they wrote.
+/// Both are final once a list is closed. The compute split takes a piece's
+/// at its own submission, which records no list behind it (a piece runs on
+/// the compute queue, where the copies' layout moves may not be), and has
+/// them recorded behind the direct segment that goes behind the piece
+/// (`crate::host::Host::execute_late`).
+#[derive(Default)]
+pub(crate) struct Asked {
+    wrote: Vec<(usize, Arc<crate::resource::HostTexture>)>,
+    readbacks: Vec<readbacks::Writes>,
+}
+
+impl Asked {
+    /// What `runs`' lists ask.
+    pub(crate) fn of(runs: &[&HostList]) -> Self {
+        let mut asked = Asked::default();
+        for run in runs {
+            asked.wrote.extend(run.wrote());
+            asked.readbacks.extend(run.readback_writes());
+        }
+        asked
+    }
+
+    /// `other`'s asking added to this one's.
+    pub(crate) fn add(&mut self, other: Asked) {
+        self.wrote.extend(other.wrote);
+        self.readbacks.extend(other.readbacks);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.wrote.is_empty() && self.readbacks.is_empty()
+    }
+
+    /// No list was found to record these behind: the textures' copies are
+    /// owed behind the next submission (`buffers::not_recorded`), the
+    /// readback objects' are not made (counted, `readbacks::not_recorded`'s
+    /// count).
+    pub(crate) fn not_recorded(self) {
+        buffers::not_recorded(&buffers::written(&self.wrote));
+        readbacks::dropped(self.readbacks.len());
+    }
+}
+
+/// [`behind`] for what `asked` holds, recorded behind `last`, the last
+/// list of submission `number` (a direct one).
+pub(crate) fn behind_asked(
+    host: &Host,
+    last: &HostList,
+    asked: Asked,
+    number: u64,
+    moved: &mut Vec<usize>,
+) -> Option<ID3D12CommandList> {
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    let kept = buffers::written(&asked.wrote);
     // The readback objects the runs' lists wrote, and the check's compares.
-    let buffer_copies = readbacks::copies(host, runs, number);
+    let buffer_copies = readbacks::copies(host, asked.readbacks, number);
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
