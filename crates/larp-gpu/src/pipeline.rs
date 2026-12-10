@@ -138,6 +138,22 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// A compute program as the console runs it: 64 lanes a wave (else 32),
+    /// the VGPRs it uses and its LDS bytes. For the card's times
+    /// (`crate::cardprograms`); none when the container is not one.
+    pub(crate) fn console_compute(&self) -> Option<(bool, u16, u32)> {
+        use larp_shader::{Container, FourCC, HwStage, native::StageIo};
+        let c = Container::parse(&self.container).ok()?;
+        let programs = larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
+        programs.iter().find(|p| p.stage == HwStage::Cs).map(|p| {
+            let lds = match &p.io {
+                StageIo::Cs(io) => io.lds_bytes(),
+                _ => 0,
+            };
+            (p.wave64, p.vgprs, lds)
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
