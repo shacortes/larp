@@ -96,7 +96,7 @@ pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE
 pub(crate) fn split_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COMPUTE_SPLIT").as_deref() == Ok("1") && crate::host::is_intel_vendor();
+        let on = std::env::var("LARP_COMPUTE_SPLIT").as_deref() == Ok("1") && crate::host::selected_vendor_is_intel();
         if on {
             tracing::info!(
                 n = split_n(),

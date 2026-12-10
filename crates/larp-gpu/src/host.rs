@@ -3384,6 +3384,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
+                        SELECTED_VENDOR.store(vendor, std::sync::atomic::Ordering::Relaxed);
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
                         } else {
@@ -14429,6 +14430,16 @@ unsafe extern "system" {
 /// vkd3d-proton on Mesa's ANV (there the DXGI adapter's `VendorId` is the Vulkan device's
 /// `vendorID`, 0x8086 for ANV, unless Wine or DXVK is set to report another card). False
 /// before the host device is made.
+/// The vendor id of the adapter the host device was made on, recorded while
+/// it is made, so code that runs during `create` can ask without re-entering
+/// [`host`] (whose `OnceLock` is still initialising then).
+static SELECTED_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether the selected host adapter is Intel's, safe to call during `create`.
+pub(crate) fn selected_vendor_is_intel() -> bool {
+    SELECTED_VENDOR.load(std::sync::atomic::Ordering::Relaxed) == 0x8086
+}
+
 pub(crate) fn is_intel_vendor() -> bool {
     static INTEL: OnceLock<bool> = OnceLock::new();
     let Some(host) = host() else { return false };
