@@ -79,7 +79,72 @@ pub(crate) const COMPUTE: usize = 1;
 /// that type, and no move to or from a state of the graphics stages
 /// (targets, depth, pixel-shader reads) on them. The waits between the
 /// queues are fence waits, which a compute queue takes as they are.
+/// [`split_on`] makes it a compute queue: the compute-split pieces
+/// (`crate::list`) are recorded on compute lists, and the title's own
+/// compute-queue submissions must then be empty or of that kind — on the
+/// title this is for (issue #1) they measured 0 ms; a submission of
+/// direct-recorded lists on it is warned of once.
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
+
+/// `LARP_COMPUTE_SPLIT=1`, on an Intel adapter: the title's graphics
+/// stream's dispatch stretches of `split_n` or more dispatches, broken by
+/// nothing a compute list may not record, are cut out and run on the
+/// compute host queue, made a real compute queue for them ([`COMPUTE_TYPE`],
+/// the CCS engine on Xe2), overlapped with the draws by the flights'
+/// ordering (`crate::host::execute_late`'s notes). Opt-in: an experiment
+/// for issue #1, off by default.
+pub(crate) fn split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COMPUTE_SPLIT").as_deref() == Ok("1") && crate::host::is_intel_vendor();
+        if on {
+            tracing::info!(
+                n = split_n(),
+                "host queues: the compute split is on (LARP_COMPUTE_SPLIT=1, an Intel adapter); a stretch of                  n dispatches is cut to the compute queue"
+            );
+        }
+        on
+    }) && !OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the title asked for something the split cannot give its
+/// submissions (`crate::host::Host::execute_late`): no more pieces are
+/// cut. The pieces already recorded run as they would have.
+static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the split off ([`split_on`]).
+pub(crate) fn split_off() {
+    OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `LARP_COMPUTE_SPLIT_N`: how many dispatches a stretch must hold before
+/// the split moves the rest of it ([`split_on`]). Twenty by default.
+pub(crate) fn split_n() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| parse_split_n(std::env::var("LARP_COMPUTE_SPLIT_N").ok().as_deref()))
+}
+
+fn parse_split_n(value: Option<&str>) -> u32 {
+    value.and_then(|n| n.trim().parse().ok()).unwrap_or(20)
+}
+
+/// `LARP_COMPUTE_SPLIT_WAIT=consumer`: where the direct work recorded
+/// behind a piece waits for it ([`split_on`]). Unset (or anything else):
+/// at the segment after the piece, as recorded — the correctness test.
+/// `consumer`: at the title's first later barrier whose before side names
+/// the compute stage or unordered access ([`crate::barriers`]
+/// `consumer`), and at the submission's last segment — so the draws
+/// between the piece and its consumer overlap with it; what no barrier
+/// of the title's orders, the flights' ordinary cross-queue analysis
+/// still does (`crate::host::Host::graphics_lists`).
+pub(crate) fn split_wait_consumer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_split_wait(std::env::var("LARP_COMPUTE_SPLIT_WAIT").ok().as_deref()) == "consumer")
+}
+
+fn parse_split_wait(value: Option<&str>) -> String {
+    value.unwrap_or_default().trim().to_owned()
+}
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
@@ -457,7 +522,22 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_one_queue;
+    use super::{parse_one_queue, parse_split_n};
+
+    #[test]
+    fn the_split_stretch_threshold_defaults_to_twenty_and_parses() {
+        assert_eq!(parse_split_n(None), 20);
+        assert_eq!(parse_split_n(Some(" 40 ")), 40);
+        assert_eq!(parse_split_n(Some("nonsense")), 20);
+    }
+
+    #[test]
+    fn only_the_consumer_wait_mode_defers_the_pieces_waits() {
+        assert_eq!(parse_split_wait(None), "");
+        assert_eq!(parse_split_wait(Some(" consumer ")), "consumer");
+        assert_eq!(parse_split_wait(Some("positional")), "positional");
+    }
+
 
     #[test]
     fn one_queue_flag_trims_environment_whitespace() {

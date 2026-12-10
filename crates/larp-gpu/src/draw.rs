@@ -3053,6 +3053,27 @@ impl State {
         self.set_again(list);
     }
 
+    /// [`Self::replay`] onto a compute-split piece (`HostList::piece`): a
+    /// list of the compute kind, where none of the graphics stages' state
+    /// goes. The bound state is set anew — the trackers cleared, so the
+    /// piece's first dispatch re-emits heaps, root signature and pipeline
+    /// — and the title's fixed-function state (targets, topology,
+    /// viewports, scissors, blend, stencil) is not: none of it exists on
+    /// a compute list. The next draw's mark of the title's sets it again
+    /// on the direct list the piece is cut back to ([`Self::replay`]).
+    pub(crate) fn replay_compute(&mut self, list: &HostList) {
+        crate::cardzones::own(list, crate::cardzones::START);
+        self.part += 1;
+        for block in &mut self.upload_blocks {
+            block.copy = None;
+        }
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.input_vertex = None;
+        self.input_index = None;
+    }
+
     /// Something not of ours recorded into `list` and left it in a state of
     /// its own (NGX, `crate::dlss`): as for a new list ([`Self::replay`]),
     /// the next draw or dispatch sets the heaps, root signatures and
