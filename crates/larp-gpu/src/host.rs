@@ -3485,6 +3485,13 @@ pub(crate) struct HostList {
     /// graphics stages (`crate::draw::State::replay_compute`), and its
     /// prelude is made of its own kind (`Host::prelude_list`).
     pub(crate) piece: bool,
+    /// The compute split's consumer wait (`crate::queues::split_wait_consumer`):
+    /// this direct list and everything behind it on its queue goes behind
+    /// the pieces cut before it in its title list, whose consumer it is
+    /// the first work of — a barrier of the title's that orders against
+    /// them stands before it (`crate::list::split_consume`), or it is the
+    /// list's last part.
+    pub(crate) behind_pieces: bool,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
@@ -8041,6 +8048,7 @@ impl Host {
             Ok(HostList {
                 list,
                 piece,
+                behind_pieces: false,
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
@@ -10821,16 +10829,24 @@ impl Host {
         // compute host queue while the split makes it a real compute
         // queue: they run on the graphics queue in order, the split stops
         // cutting pieces, and this is warned of once (`split_off`).
-        let segments: Vec<(usize, Vec<usize>)> = if queue == crate::queues::GRAPHICS
+        // Each segment also says whether it is a consumer of the pieces
+        // before it ([`HostList::behind_pieces`]): in the consumer wait
+        // mode a marked segment is its own — the wait is placed for it,
+        // and the segments before it run unordered against the pieces, as
+        // the title left them.
+        let consumer = crate::queues::split_wait_consumer();
+        let segments: Vec<(usize, bool, Vec<usize>)> = if queue == crate::queues::GRAPHICS
             && crate::queues::split_on()
             && order.iter().any(|&i| lists[i].host().piece)
         {
-            let mut segments: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut segments: Vec<(usize, bool, Vec<usize>)> = Vec::new();
             for &i in &order {
-                let of = if lists[i].host().piece { crate::queues::COMPUTE } else { crate::queues::GRAPHICS };
+                let list = lists[i].host();
+                let of = if list.piece { crate::queues::COMPUTE } else { crate::queues::GRAPHICS };
+                let marked = list.behind_pieces;
                 match segments.last_mut() {
-                    Some((of_runs, positions)) if *of_runs == of => positions.push(i),
-                    _ => segments.push((of, vec![i])),
+                    Some((of_runs, _, positions)) if *of_runs == of && !marked => positions.push(i),
+                    _ => segments.push((of, marked, vec![i])),
                 }
             }
             segments
@@ -10842,9 +10858,9 @@ impl Host {
                 );
             });
             crate::queues::split_off();
-            vec![(crate::queues::GRAPHICS, order.clone())]
+            vec![(crate::queues::GRAPHICS, false, order.clone())]
         } else {
-            vec![(queue, order.clone())]
+            vec![(queue, false, order.clone())]
         };
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
@@ -10852,10 +10868,28 @@ impl Host {
         // Each segment takes its lists as it submits them; what a
         // submission could not take is given back unrun.
         let mut lists: Vec<Option<crate::list::Detached>> = lists.into_iter().map(Some).collect();
-        let mut after = after;
+        // The fences of the segments so far, each behind the ones before it:
+        // the graphics value a piece goes behind, the compute one a direct
+        // segment goes behind where it waits for the pieces. They start at
+        // the title's own values and rise with each segment's signal; the
+        // submission lock is held by each submit, so nothing of another
+        // thread's is missed between them.
+        let mut graphics = after[crate::queues::GRAPHICS];
+        let mut compute = after[crate::queues::COMPUTE];
+        let n = segments.len();
         let mut most = false;
-        for (_, (queue, positions)) in segments.into_iter().enumerate() {
+        for (at, (queue, marked, positions)) in segments.into_iter().enumerate() {
             let sent = {
+                // The consumer wait's modes: at the segment after the
+                // piece as recorded (nothing marked, every segment
+                // behind the pieces), or at the marked segments and the
+                // submission's last only (`crate::queues::split_wait_consumer`).
+                let behind = !consumer || marked || at + 1 == n;
+                let after = if queue == crate::queues::GRAPHICS {
+                    [graphics, if behind { compute } else { after[crate::queues::COMPUTE] }]
+                } else {
+                    [graphics, compute]
+                };
                 let runs: Vec<&HostList> = positions
                     .iter()
                     .map(|&i| lists[i].as_ref().map(|d| d.host()).expect("a list of the segment"))
@@ -10912,13 +10946,17 @@ impl Host {
                 *flying >= LATE_MOST
             };
             LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
-            // The segment behind goes behind this one's fence, as the
-            // title's own waits would order it; a piece behind the direct
-            // segment before it, the direct rest behind the piece. (The
-            // next segment's submission takes the lock again; whatever
-            // slips in between is ordered against both flights by the
-            // line, as anything later is.)
-            after[queue] = after[queue].max(sent.fence);
+            // The fences the segments behind go by: a piece behind the
+            // direct segment before it, a direct segment behind the
+            // pieces wherever it waits for them. (The next segment's
+            // submission takes the lock again; whatever slips in between
+            // is ordered against both flights by the line, as anything
+            // later is.)
+            if sent.queue == crate::queues::GRAPHICS {
+                graphics = sent.fence;
+            } else {
+                compute = sent.fence;
+            }
             drop(submitted);
         }
         RELAY_MOVED.notify_one();

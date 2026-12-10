@@ -128,6 +128,24 @@ fn parse_split_n(value: Option<&str>) -> u32 {
     value.and_then(|n| n.trim().parse().ok()).unwrap_or(20)
 }
 
+/// `LARP_COMPUTE_SPLIT_WAIT=consumer`: where the direct work recorded
+/// behind a piece waits for it ([`split_on`]). Unset (or anything else):
+/// at the segment after the piece, as recorded — the correctness test.
+/// `consumer`: at the title's first later barrier whose before side names
+/// the compute stage or unordered access ([`crate::barriers`]
+/// `consumer`), and at the submission's last segment — so the draws
+/// between the piece and its consumer overlap with it; what no barrier
+/// of the title's orders, the flights' ordinary cross-queue analysis
+/// still does (`crate::host::Host::graphics_lists`).
+pub(crate) fn split_wait_consumer() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_split_wait(std::env::var("LARP_COMPUTE_SPLIT_WAIT").ok().as_deref()) == "consumer")
+}
+
+fn parse_split_wait(value: Option<&str>) -> String {
+    value.unwrap_or_default().trim().to_owned()
+}
+
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
@@ -511,6 +529,13 @@ mod tests {
         assert_eq!(parse_split_n(None), 20);
         assert_eq!(parse_split_n(Some(" 40 ")), 40);
         assert_eq!(parse_split_n(Some("nonsense")), 20);
+    }
+
+    #[test]
+    fn only_the_consumer_wait_mode_defers_the_pieces_waits() {
+        assert_eq!(parse_split_wait(None), "");
+        assert_eq!(parse_split_wait(Some(" consumer ")), "consumer");
+        assert_eq!(parse_split_wait(Some("positional")), "positional");
     }
 
 

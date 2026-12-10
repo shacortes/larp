@@ -1097,6 +1097,28 @@ pub(crate) fn asks(count: u32, groups: *const u8) -> u8 {
     })
 }
 
+/// Whether the title's barrier groups order against compute work before
+/// them: an entry's before side names the compute stage or every stage, or
+/// unordered access. The compute split's consumer of a piece
+/// (`crate::queues::split_wait_consumer`; [`asks`] for what breaks a
+/// stretch). Read and nothing recorded.
+pub(crate) fn consumer(count: u32, groups: *const u8) -> bool {
+    thread_local! {
+        static READ: std::cell::RefCell<Read> = Default::default();
+    }
+    READ.with_borrow_mut(|read| {
+        self::read(count, groups, read);
+        let stage = SYNC_ALL | SYNC_COMPUTE_SHADING;
+        read.kept
+            .iter()
+            .any(|g| g.sync[0] & stage != 0 || g.access[0] & ACCESS_UNORDERED_ACCESS != 0)
+            || read
+                .textures
+                .iter()
+                .any(|t| t.sync[0] & stage != 0 || t.access[0] & ACCESS_UNORDERED_ACCESS != 0)
+    })
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {

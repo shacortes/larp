@@ -145,6 +145,10 @@ struct List {
     /// `split_n` of them the list is cut and the rest of the stretch
     /// records into a piece of the compute kind ([`cut_split`]).
     split_clean: bool,
+    /// The pieces cut since the part the list's recording is in last went
+    /// behind them (`split_consume`): the consumer wait's bookkeeping
+    /// (`crate::queues::split_wait_consumer`).
+    split_pending: u32,
 }
 
 #[derive(Default)]
@@ -500,6 +504,9 @@ fn split_dispatch(this: This) {
             // next dispatch, said once by `Host::new_piece_list`.)
             if list.split_stretch >= crate::queues::split_n() && cut_split(this, true) {
                 SPLIT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // The consumer wait (`split_consume`) may have this piece
+                // waited for later than the part behind it.
+                list.split_pending += 1;
             }
         }
         None => {}
@@ -547,6 +554,32 @@ fn split_reset(this: This) {
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     list.split_clean = false;
     list.split_stretch = 0;
+    list.split_pending = 0;
+}
+
+/// The compute split's consumer wait (`crate::queues::split_wait_consumer`)
+/// at a barrier of the title's that orders against the compute work before
+/// it ([`crate::barriers`]'s `consumer`): the pieces still unwaited for
+/// are waited for from here — the part the barrier records into and
+/// everything behind it on the graphics queue — by cutting the recording
+/// and marking the fresh part ([`HostList::behind_pieces`]), or by marking
+/// the part it is in where nothing was recorded since the piece (the cut
+/// would cut nothing). Whether any piece was waited for.
+fn split_consume(this: This) -> bool {
+    // SAFETY: as [`split_dispatch`].
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.split_pending == 0 {
+        return false;
+    }
+    if list.host.as_ref().is_some_and(|h| h.piece) {
+        return false;
+    }
+    cut_split(this, false);
+    if let Some(host) = list.host.as_mut() {
+        host.behind_pieces = true;
+    }
+    list.split_pending = 0;
+    true
 }
 
 /// Cuts `this`'s recording at a compute-split boundary ([`split_dispatch`],
@@ -885,7 +918,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(mut host) = list.host.replace(fresh) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
@@ -894,6 +927,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        // The compute split's consumer wait: pieces still unwaited for
+        // are waited for at the list's last part — the recording never
+        // went behind them ([`split_consume`], `split_wait_consumer`).
+        if !host.piece {
+            let pending = list.split_pending;
+            host.behind_pieces |= pending > 0;
+        }
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -1112,6 +1152,7 @@ fn new_list(
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         split_stretch: 0,
         split_clean: false,
+        split_pending: 0,
     });
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -2235,6 +2276,11 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
     split_break(this);
+    // A wait of the title's for earlier work (an ALL / COMMON barrier)
+    // orders against the compute work before it: a consumer.
+    if crate::queues::split_wait_consumer() {
+        split_consume(this);
+    }
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2811,7 +2857,21 @@ extern "system" fn wait_value64(
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    split_barrier(this, crate::barriers::asks(count, groups));
+    let asks = crate::barriers::asks(count, groups);
+    if asks != 0 {
+        split_barrier(this, asks);
+    } else if crate::queues::split_wait_consumer()
+        && crate::barriers::consumer(count, groups)
+        && split_consume(this)
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::debug!(
+                "the compute split: a barrier of the title's orders against the pieces before it; \
+                 the part behind it waits for them (LARP_COMPUTE_SPLIT_WAIT=consumer)"
+            );
+        });
+    }
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
