@@ -128,6 +128,11 @@ const LAYOUT_DISPLAYED: u32 = 31;
 /// INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING, DEPTH_STENCIL, RENDER_TARGET,
 /// COMPUTE_SHADING, COPY, RESOLVE, EXECUTE_INDIRECT, ALL_SHADING.
 const SYNC_IMAGE: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
+/// The sync bits a list of the compute kind may not name, of those: the
+/// graphics stages (INDEX_INPUT, VERTEX_SHADING, PIXEL_SHADING,
+/// DEPTH_STENCIL, RENDER_TARGET, RESOLVE, ALL_SHADING, which holds pixel
+/// shading). ALL, COMPUTE_SHADING, COPY and EXECUTE_INDIRECT it may.
+const SYNC_DIRECT_ONLY: u32 = SYNC_IMAGE & !(SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_EXECUTE_INDIRECT);
 /// The access bits its access mapping gives (`gctx_state_code_to_barrier_access`
 /// 0x144E3A820); NO_ACCESS only alone.
 const ACCESS_IMAGE: u32 =
@@ -182,6 +187,20 @@ struct TextureRecord {
 }
 /// A texture barrier's first mip level when it names every subresource.
 const ALL_SUBRESOURCES: u32 = u32::MAX;
+
+/// What a texture layout asks of a barrier call that names it: nothing a
+/// list of the compute kind cannot record (COMMON, unordered access,
+/// shader resource, the copy layouts), the direct queue (a target, depth,
+/// resolve or shading-rate layout), or a read of the graphics stages
+/// (generic read — counted apart, for it may be more than a list of the
+/// compute kind is refused: the host under Wine may take it).
+fn layout_asks(layout: u32) -> u8 {
+    match layout {
+        LAYOUT_COMMON | LAYOUT_UNORDERED_ACCESS | LAYOUT_SHADER_RESOURCE | LAYOUT_COPY_SOURCE | LAYOUT_COPY_DEST => 0,
+        LAYOUT_GENERIC_READ => 4,
+        _ => 2,
+    }
+}
 const _: () = assert!(size_of::<Group>() == 16);
 const _: () = assert!(size_of::<BufferRecord>() == 40);
 const _: () = assert!(size_of::<TextureRecord>() == 64);
@@ -1095,6 +1114,25 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
+        // Counted for the card's sums (nothing when the call records
+        // nothing): what it holds that a list of the compute kind cannot
+        // record — a sync bit of the graphics stages in its globals, or a
+        // texture layout it has no access to (a target, depth, resolve or
+        // shading-rate one; generic read told apart from them) — is what
+        // tells the compute runs its dispatches could move to one from
+        // those they could only wait behind, cut at their blockers.
+        let mut asks = 0u8;
+        if read.kept.iter().any(|g| g.sync.iter().any(|s| s & SYNC_DIRECT_ONLY != 0)) {
+            asks |= 1;
+        }
+        for t in &read.textures {
+            for layout in t.layout {
+                asks |= layout_asks(layout);
+            }
+        }
+        if !(read.kept.is_empty() && read.textures.is_empty()) {
+            crate::cardzones::counted_title_barrier(list, asks);
+        }
         read.widen();
         read.host_access();
         #[cfg(feature = "diagnostics")]
@@ -1165,6 +1203,8 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
+    // An ALL / COMMON wait: what a list of the compute kind may record too.
+    crate::cardzones::counted_title_barrier(list, 0);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     record(&list.list7, &[FULL], &[]);
