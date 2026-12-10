@@ -209,11 +209,14 @@ struct Mark {
     /// taken ([`counted_title_barrier`]).
     barriers: u32,
     /// Of them those a list of the compute kind cannot record
-    /// ([`counted_title_barrier`] with the direct queue asked of it): a
-    /// sync bit of the graphics stages or a texture layout it has no
-    /// access to. What the rest are, a compute run moved to one could
-    /// record as it stands.
-    direct: u32,
+    /// ([`counted_title_barrier`]): bit 0 a sync bit of the graphics
+    /// stages, bit 1 a target, depth, resolve or shading-rate layout, bit
+    /// 2 a generic-read layout (`crate::barriers` `layout_asks`). What the
+    /// rest are, a compute run moved to one could record as it stands;
+    /// where a mark holds one of these, the run is cut there: a stretch
+    /// between two of them is what could move with nothing else asked of
+    /// it ([`SUBS`]).
+    asks: u8,
 }
 
 #[derive(Default)]
@@ -345,17 +348,17 @@ pub(crate) fn counted_dispatch(list: &HostList) {
 /// A barrier or a wait the title asked for was recorded under `list`'s
 /// last mark ([`crate::barriers`]'s `title_groups` and `sync_wait`):
 /// counted there when the sums are on and the mark is of the dispatch
-/// class. `direct`: the call holds something a list of the compute kind
-/// cannot record (`crate::barriers`: a sync bit of the graphics stages or
-/// a texture layout it has no access to); what a run with none of those
-/// holds, a compute run moved to one could take along. What the layer's
+/// class. `asks`: what the call holds that a list of the compute kind
+/// cannot record, a bit of [`Mark::asks`]; what a run with none of
+/// those holds, a compute run moved to one could take along. What the layer's
 /// own barriers ([`crate::barriers`] `wait`) are not counted: the layer
 /// can leave them behind a compute run it moves. A run or a mark with
 /// none of the title's inside it is the share its dispatches could move
 /// to a queue of the compute kind with nothing else asked of it; one with
-/// none the direct queue is asked of could take its barriers along
-/// ([`RUNS`], [`AGAIN`]).
-pub(crate) fn counted_title_barrier(list: &HostList, direct: bool) {
+/// none the direct queue is asked of could take its barriers along;
+/// where one is asked of, the run cut there and the stretch between two
+/// of them measured apart ([`RUNS`], [`AGAIN`], [`SUBS`]).
+pub(crate) fn counted_title_barrier(list: &HostList, asks: u8) {
     if !times() {
         return;
     }
@@ -365,9 +368,7 @@ pub(crate) fn counted_title_barrier(list: &HostList, direct: bool) {
         && class(mark.name.as_ref()) == 3
     {
         mark.barriers += 1;
-        if direct {
-            mark.direct += 1;
-        }
+        mark.asks |= asks;
     }
 }
 
@@ -400,7 +401,7 @@ fn marked(
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     }
-    m.marks.push(Mark { scope, name, dispatches: 0, barriers: 0, direct: 0 });
+    m.marks.push(Mark { scope, name, dispatches: 0, barriers: 0, asks: 0 });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -914,6 +915,10 @@ struct Runs {
     movable_stretches: u64,
     movable_dispatches: u64,
     movable_ticks: u64,
+    /// Of the stretches with a blocker ([`Mark::asks`]), those whose
+    /// blockers hold each kind: a sync bit, a target or depth layout, a
+    /// generic-read layout.
+    kind_stretches: [u64; 3],
 }
 
 impl Runs {
@@ -928,9 +933,10 @@ impl Runs {
         movable_stretches: 0,
         movable_dispatches: 0,
         movable_ticks: 0,
+        kind_stretches: [0; 3],
     };
 
-    fn add(&mut self, dispatches: u64, ticks: u64, clean: bool, movable: bool) {
+    fn add(&mut self, dispatches: u64, ticks: u64, clean: bool, asks: u64) {
         self.stretches += 1;
         self.dispatches += dispatches;
         self.ticks += ticks;
@@ -939,10 +945,16 @@ impl Runs {
             self.clean_dispatches += dispatches;
             self.clean_ticks += ticks;
         }
-        if movable {
+        if asks == 0 {
             self.movable_stretches += 1;
             self.movable_dispatches += dispatches;
             self.movable_ticks += ticks;
+        } else {
+            for (k, kind) in self.kind_stretches.iter_mut().enumerate() {
+                if asks & (1 << k) != 0 {
+                    *kind += 1;
+                }
+            }
         }
     }
 }
@@ -958,11 +970,19 @@ static RUNS: [Mutex<[Runs; RUN_OF.len() + 1]>; 2] =
 static AGAIN: [Mutex<[Runs; RUN_OF.len() + 1]>; 2] =
     [const { Mutex::new([Runs::ZERO; RUN_OF.len() + 1]) }; 2];
 
+/// Per host queue, by the dispatches in them ([`run_of`]): the stretches
+/// of a landed list's marks between the barriers that ask the direct queue
+/// ([`compute_cut`]) since the last report. What the compute runs hold cut
+/// at their blockers: the share that could move to a queue of the compute
+/// kind a list at a time, whatever its barriers.
+static SUBS: [Mutex<[Runs; RUN_OF.len() + 1]>; 2] =
+    [const { Mutex::new([Runs::ZERO; RUN_OF.len() + 1]) }; 2];
+
 /// The compute runs among `marks`, their ticks per mark in `t` (one behind
 /// each, the close's behind the last): each a run of marks of the dispatch
 /// class, one after the other, ended by a mark of another kind or the
-/// list's end. What each holds: the dispatches, the barriers of the title's
-/// and of them those that ask the direct queue, recorded under its marks
+/// list's end. What each holds: the dispatches, the barriers of the title's, of
+/// them what asks the direct queue ([`Mark::asks`]), recorded under its marks
 /// ([`counted_dispatch`], [`counted_title_barrier`]), and its ticks.
 fn compute_runs<'a>(marks: &'a [Mark], t: &'a [u64]) -> impl Iterator<Item = (u64, u64, u64, u64)> + 'a {
     let mut marks = marks.iter().enumerate().peekable();
@@ -979,9 +999,34 @@ fn compute_runs<'a>(marks: &'a [Mark], t: &'a [u64]) -> impl Iterator<Item = (u6
             held = (
                 held.0 + u64::from(mark.dispatches),
                 held.1 + u64::from(mark.barriers),
-                held.2 + u64::from(mark.direct),
+                held.2 | u64::from(mark.asks),
                 held.3 + t[k + 1].saturating_sub(t[k]),
             );
+        }
+        Some(held)
+    })
+}
+
+/// The stretches of `marks`, their ticks per mark in `t` (one behind each,
+/// the close's behind the last), between the barriers that ask the direct
+/// queue: the compute runs of [`compute_runs`] cut at every mark that
+/// holds one ([`Mark::asks`]) and at every mark of another kind, the
+/// list's end as they all. What each holds: the dispatches and the ticks
+/// of its marks. A mark that holds a blocker counts none of its own: the
+/// barrier stands somewhere among its dispatches, and where is not told.
+fn compute_cut<'a>(marks: &'a [Mark], t: &'a [u64]) -> impl Iterator<Item = (u64, u64)> + 'a {
+    let mut marks = marks.iter().enumerate().peekable();
+    std::iter::from_fn(move || {
+        while marks.peek().is_some_and(|(_, m)| class(m.name.as_ref()) != 3 || m.asks != 0) {
+            marks.next();
+        }
+        marks.peek()?;
+        let mut held = (0u64, 0u64);
+        for (k, mark) in marks.by_ref() {
+            if class(mark.name.as_ref()) != 3 || mark.asks != 0 {
+                break;
+            }
+            held = (held.0 + u64::from(mark.dispatches), held.1 + t[k + 1].saturating_sub(t[k]));
         }
         Some(held)
     })
@@ -1000,6 +1045,7 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut runs = RUNS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut again = AGAIN[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let mut subs = SUBS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
@@ -1014,7 +1060,7 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
                 u64::from(mark.dispatches),
                 ticks,
                 mark.barriers == 0,
-                mark.direct == 0,
+                u64::from(mark.asks),
             );
         }
         let s = match sums.get_mut(mark.name.as_ref()) {
@@ -1025,8 +1071,11 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
     }
-    for (dispatches, barriers, direct, ticks) in compute_runs(marks, t) {
-        runs[run_of(dispatches)].add(dispatches, ticks, barriers == 0, direct == 0);
+    for (dispatches, barriers, asks, ticks) in compute_runs(marks, t) {
+        runs[run_of(dispatches)].add(dispatches, ticks, barriers == 0, asks);
+    }
+    for (dispatches, ticks) in compute_cut(marks, t) {
+        subs[run_of(dispatches)].add(dispatches, ticks, false, 0);
     }
 }
 
@@ -1170,10 +1219,12 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
-    // Per queue: the compute runs, and the dispatch marks by the
-    // dispatches they hold, in the report's words below.
+    // Per queue: the compute runs, the dispatch marks by the dispatches
+    // they hold, and the compute runs cut at the barriers that ask the
+    // direct queue, in the report's words below.
     let mut run_lines: Vec<String> = Vec::new();
     let mut again_lines: Vec<String> = Vec::new();
+    let mut cut_lines: Vec<String> = Vec::new();
     // Both queues' stretches by class ([`class`]): milliseconds, stretches, kinds.
     let mut classes = [(0.0f64, 0u64, 0usize); CLASSES.len()];
     let mut gaps_ms = 0.0;
@@ -1194,6 +1245,7 @@ pub(crate) fn report() {
         let lengths = std::mem::take(&mut *LENGTHS[queue].lock().unwrap_or_else(|e| e.into_inner()));
         let runs = std::mem::take(&mut *RUNS[queue].lock().unwrap_or_else(|e| e.into_inner()));
         let again = std::mem::take(&mut *AGAIN[queue].lock().unwrap_or_else(|e| e.into_inner()));
+        let subs = std::mem::take(&mut *SUBS[queue].lock().unwrap_or_else(|e| e.into_inner()));
         // One row of the compute runs or of the dispatch marks they are
         // told from, in the report's words: what there is of it a frame,
         // and of it what has no barrier of the title's inside, and what
@@ -1206,7 +1258,9 @@ pub(crate) fn report() {
                 format!(
                     "{:.1} stretches, {:.1} dispatches, {:.3} ms; of them with no barrier of the title's \
                      inside: {:.1} stretches, {:.1} dispatches, {:.3} ms; with none a list of the compute \
-                     kind cannot record: {:.1} stretches, {:.1} dispatches, {:.3} ms",
+                     kind cannot record: {:.1} stretches, {:.1} dispatches, {:.3} ms; of the rest, whose \
+                     blockers hold: a graphics sync bit {:.1}, a target or depth layout {:.1}, a \
+                     generic-read layout {:.1}",
                     r.stretches as f64 / frames,
                     r.dispatches as f64 / frames,
                     ms(r.ticks) / frames,
@@ -1216,6 +1270,9 @@ pub(crate) fn report() {
                     r.movable_stretches as f64 / frames,
                     r.movable_dispatches as f64 / frames,
                     ms(r.movable_ticks) / frames,
+                    r.kind_stretches[0] as f64 / frames,
+                    r.kind_stretches[1] as f64 / frames,
+                    r.kind_stretches[2] as f64 / frames,
                 )
             }
         };
@@ -1234,6 +1291,22 @@ pub(crate) fn report() {
                 .map(|(r, name)| format!("{name}: {}", row(r)))
                 .collect();
             again_lines.push(format!("{}queue: {}", ["graphics ", "compute "][queue], by.join("; ")));
+        }
+        if subs.iter().any(|r| r.stretches != 0) {
+            // The cut needs only the stretch, its dispatches and its time.
+            let by: Vec<String> = subs
+                .iter()
+                .zip(["of one program", "2-4 dispatches", "5-20 dispatches", "more dispatches"])
+                .map(|(r, name)| {
+                    format!(
+                        "{name}: {:.1} stretches, {:.1} dispatches, {:.3} ms",
+                        r.stretches as f64 / frames,
+                        r.dispatches as f64 / frames,
+                        ms(r.ticks) / frames,
+                    )
+                })
+                .collect();
+            cut_lines.push(format!("{}queue: {}", ["graphics ", "compute "][queue], by.join("; ")));
         }
         for (class, of_class) in lengths.iter().enumerate() {
             for (length, &(stretches, ticks)) in of_class.iter().enumerate() {
@@ -1360,6 +1433,15 @@ pub(crate) fn report() {
             run_lines.join("; ")
         );
     }
+    if !cut_lines.is_empty() {
+        tracing::info!(
+            "the card's compute runs cut at the barriers that ask the direct queue (LARP_CARD_TIMES), per frame \
+             over {frames:.0} frames: the stretches of dispatch work between the title's barriers a list of the \
+             compute kind cannot record, the compute runs above cut at every one of them — what could move to a \
+             queue of the compute kind a list at a time, whatever its barriers: {}",
+            cut_lines.join("; ")
+        );
+    }
     if !again_lines.is_empty() {
         tracing::info!(
             "the card's dispatch marks by the dispatches they hold (LARP_CARD_TIMES), per frame over \
@@ -1464,19 +1546,19 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod run_tests {
-    use super::{Mark, RUN_OF, compute_runs, run_of};
+    use super::{Mark, RUN_OF, compute_cut, compute_runs, run_of};
     use std::borrow::Cow;
 
     /// A mark named `name` with `dispatches` dispatches and `barriers`
-    /// barriers of the title's counted under it, `direct` of them asking
-    /// the direct queue.
-    fn mark(name: &str, dispatches: u32, barriers: u32, direct: u32) -> Mark {
+    /// barriers of the title's counted under it, `asks` what the blockers
+    /// among them ask of the direct queue ([`Mark::asks`]'s bits).
+    fn mark(name: &str, dispatches: u32, barriers: u32, asks: u8) -> Mark {
         Mark {
             scope: None,
             name: Cow::Owned(name.to_owned()),
             dispatches,
             barriers,
-            direct,
+            asks,
         }
     }
 
@@ -1500,8 +1582,9 @@ mod run_tests {
 
     /// A run is marks of the dispatch class one after the other; a mark of
     /// another kind ends it, and the list's end does too. What it holds is
-    /// the dispatches, the title's barriers under its marks and of them
-    /// those that ask the direct queue, and the ticks of their stretches.
+    /// the dispatches, the title's barriers under its marks, what the
+    /// blockers among them ask of the direct queue, and the ticks of their
+    /// stretches.
     #[test]
     fn compute_runs_hold_the_marks_of_the_dispatch_class_between_the_rest() {
         let marks = [
@@ -1509,7 +1592,7 @@ mod run_tests {
             mark("compute aaaa", 3, 1, 1),
             mark("draws: vertex bbbb + pixel cccc", 0, 0, 0),
             mark("compute aaaa", 2, 1, 0),
-            mark("compute dddd", 4, 2, 2),
+            mark("compute dddd", 4, 2, 6),
             mark("layer: XeSS upscaling", 0, 0, 0),
             mark("compute aaaa", 1, 0, 0),
         ];
@@ -1520,7 +1603,7 @@ mod run_tests {
             held,
             [
                 (3, 1, 1, 10),  // compute aaaa, ended by the draw's mark
-                (6, 3, 2, 20),  // compute aaaa and compute dddd, ended by the layer's own
+                (6, 3, 6, 20),  // compute aaaa and compute dddd, ended by the layer's own
                 (1, 0, 0, 5),   // compute aaaa, ended by the list's end
             ]
         );
@@ -1533,6 +1616,23 @@ mod run_tests {
         let marks = [mark("dispatches", 7, 3, 3)];
         let t = [0, 100];
         assert_eq!(compute_runs(&marks, &t).collect::<Vec<_>>(), [(7, 3, 3, 100)]);
+    }
+
+    /// A mark that holds a blocker ends a cut stretch: its own dispatches
+    /// count nowhere (where among them the barrier stands is not told), a
+    /// mark of another kind and the list's end end a stretch as they end a
+    /// run.
+    #[test]
+    fn the_cut_of_a_run_falls_at_every_mark_that_holds_a_blocker() {
+        let marks = [
+            mark("compute aaaa", 3, 0, 0),
+            mark("compute dddd", 2, 1, 4),
+            mark("compute eeee", 1, 0, 0),
+            mark("draws: vertex bbbb + pixel cccc", 0, 0, 0),
+            mark("compute aaaa", 1, 0, 0),
+        ];
+        let t = [0, 10, 20, 30, 40, 50];
+        assert_eq!(compute_cut(&marks, &t).collect::<Vec<_>>(), [(3, 10), (1, 10), (1, 10)]);
     }
 }
 
