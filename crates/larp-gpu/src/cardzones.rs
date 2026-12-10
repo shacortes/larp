@@ -805,12 +805,38 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// The lengths [`report`] sorts every stretch of a class by, in
+/// microseconds: under each, and from the last up. Many short stretches
+/// are work whose cost is by the stretch (what stands between two
+/// timestamps whatever is drawn or dispatched); few long ones are work
+/// by the pixel or the element.
+const LENGTHS_US: [u64; 5] = [5, 10, 20, 50, 200];
+
+/// Per host queue, class ([`class`]) and length ([`LENGTHS_US`]): the
+/// stretches since the last report and their ticks.
+static LENGTHS: [Mutex<[[(u64, u64); LENGTHS_US.len() + 1]; CLASSES.len()]>; 2] =
+    [const { Mutex::new([[(0, 0); LENGTHS_US.len() + 1]; CLASSES.len()]) }; 2];
+
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+    // The queue's ticks a second, asked once.
+    static HZ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let mut hz = HZ[queue].load(Ordering::Relaxed);
+    if hz == 0 {
+        hz = crate::host::host_if_initialized().and_then(|h| h.queue_clock(queue)).map_or(0, |(_, hz)| hz);
+        HZ[queue].store(hz, Ordering::Relaxed);
+    }
+    let mut lengths = LENGTHS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
+        if hz != 0 {
+            let us = ticks.saturating_mul(1_000_000) / hz;
+            let length = LENGTHS_US.iter().position(|&most| us < most).unwrap_or(LENGTHS_US.len());
+            let l = &mut lengths[class(mark.name.as_ref())][length];
+            *l = (l.0 + 1, l.1 + ticks);
+        }
         let s = match sums.get_mut(mark.name.as_ref()) {
             Some(s) => s,
             None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
@@ -964,6 +990,7 @@ pub(crate) fn report() {
     // Both queues' stretches by class ([`class`]): milliseconds, stretches, kinds.
     let mut classes = [(0.0f64, 0u64, 0usize); CLASSES.len()];
     let mut gaps_ms = 0.0;
+    let mut by_length = [[(0.0f64, 0.0f64); LENGTHS_US.len() + 1]; CLASSES.len()];
     for queue in 0..2 {
         let hz = crate::host::host_if_initialized()
             .and_then(|h| h.queue_clock(queue))
@@ -977,6 +1004,13 @@ pub(crate) fn report() {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        let lengths = std::mem::take(&mut *LENGTHS[queue].lock().unwrap_or_else(|e| e.into_inner()));
+        for (class, of_class) in lengths.iter().enumerate() {
+            for (length, &(stretches, ticks)) in of_class.iter().enumerate() {
+                let l = &mut by_length[class][length];
+                *l = (l.0 + stretches as f64 / frames, l.1 + ms(ticks) / frames);
+            }
+        }
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
@@ -1065,6 +1099,26 @@ pub(crate) fn report() {
         by_class.join("; "),
         classes.iter().map(|c| c.1).sum::<u64>() as f64 / frames,
     );
+    let lengths: Vec<String> = CLASSES
+        .iter()
+        .zip(by_length)
+        .filter(|(_, of_class)| of_class.iter().any(|l| l.0 > 0.0))
+        .map(|(name, of_class)| {
+            let each: Vec<String> = of_class
+                .iter()
+                .enumerate()
+                .map(|(length, (stretches, ms))| match LENGTHS_US.get(length) {
+                    Some(most) => format!("under {most} us {stretches:.1} in {ms:.3} ms"),
+                    None => format!("longer {stretches:.1} in {ms:.3} ms"),
+                })
+                .collect();
+            format!("{name}: {}", each.join(", "))
+        })
+        .collect();
+    tracing::info!(
+        "the card's stretches by class and length (LARP_CARD_TIMES), per frame over {frames:.0} frames, both queues: {}",
+        lengths.join("; ")
+    );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1099,17 +1153,21 @@ const CLASSES: [&str; 6] = [
 /// dispatch of the title's ([`START`], [`AFTER_UPSCALER`]). A program the
 /// names file names keeps its stage in brackets ([`program`]).
 fn class(name: &str) -> usize {
-    let has = |stage: &str| name.contains(&format!("{stage} "));
     if let Some(programs) = name.strip_prefix(DRAWS) {
-        let has = |stage: &str| programs.contains(&format!("{stage} "));
-        return if has("mesh") { 0 } else if has("vertex") { 1 } else { 2 };
+        return if programs.contains("mesh ") {
+            0
+        } else if programs.contains("vertex ") {
+            1
+        } else {
+            2
+        };
     }
     match name {
         "draws" => 2,
         "dispatches" => 3,
         START | AFTER_UPSCALER => 5,
         _ if name.starts_with("layer: ") => 4,
-        _ if has("compute") => 3,
+        _ if name.contains("compute ") => 3,
         _ => 5,
     }
 }
