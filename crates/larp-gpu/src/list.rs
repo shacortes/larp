@@ -470,14 +470,73 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// they hold, for the log line ([`split_log`]).
 static SPLIT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// What ends a dispatch stretch of the compute split ([`split_break`]),
+/// each counted apart for the log line ([`ENDED`]).
+#[derive(Clone, Copy)]
+enum End {
+    /// A draw, a mesh dispatch, an indirect execution of a draw.
+    Draw,
+    /// A copy of the title's (buffers, textures, memory).
+    Copy,
+    /// A clear of a target or depth, or a resolve.
+    Clear,
+    /// A query begun, ended or resolved.
+    Query,
+    /// A bottom-of-pipe value write a queue waits for: its host list ends
+    /// there ([`end_at_write`]).
+    Write,
+    /// A wait for a memory value: the list is cut there ([`cut`]).
+    Wait,
+    /// The title's barrier groups holding what a list of the compute kind
+    /// cannot record (`crate::barriers` `asks`).
+    Barrier,
+    /// A `ResourceBarrier` of the title's ([`barrier`]): its states are
+    /// not told apart.
+    Legacy,
+    /// The list's close.
+    Close,
+}
+
+/// [`End`]'s names in the log line, in its order.
+const END_NAMES: [&str; 9] = [
+    "a draw",
+    "a copy",
+    "a clear or resolve",
+    "a query",
+    "a value write a queue waits for",
+    "a value wait",
+    "a barrier a compute list cannot record",
+    "a ResourceBarrier",
+    "the list's close",
+];
+
+const _: () = assert!(End::Close as usize + 1 == END_NAMES.len());
+
+/// The stretches since the last report that held at least [`ENDED_FROM`]
+/// dispatches when they ended, by what ended them ([`End`]): how many,
+/// the dispatches they held, and how many of them reached `split_n` (cut
+/// into a piece). Against the cut metric (`crate::cardzones`'s "cut at the
+/// barriers that ask the direct queue"), which ends a stretch at a draw,
+/// the layer's own work, a list's start or end and a barrier that asks the
+/// direct queue only, these say which of the split's breakers keeps the
+/// long stretches whole.
+static ENDED: [[std::sync::atomic::AtomicU64; 3]; END_NAMES.len()] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; END_NAMES.len()];
+
+/// The shortest stretch [`ENDED`] counts.
+const ENDED_FROM: u32 = 5;
+
 /// The compute split at a dispatch of the title's
 /// (`crate::queues::split_on`): a direct list's dispatch stretch counts
-/// its dispatches — every draw, copy, clear, resolve, query, write, wait
-/// and barrier that asks the direct queue ends it ([`split_break`],
-/// [`split_barrier`]) — and at `split_n` of them the list is cut there
-/// ([`cut_split`]): the dispatches from here on record into a piece of
-/// the compute kind. Called before the dispatch records, on the title's
-/// thread; nothing else records into the list meanwhile.
+/// its dispatches — every draw, copy, clear, resolve, query, waited value
+/// write, value wait and barrier that asks the direct queue ends it
+/// ([`split_break`], [`split_barrier`]) — and at `split_n` of them the
+/// list is cut there ([`cut_split`]): the dispatches from here on record
+/// into a piece of the compute kind. An indirect execution of dispatches
+/// is a dispatch here, as it is for the cut metric (its records go to the
+/// compute pipeline it binds, `crate::draw::State::execute_indirect`).
+/// Called before the dispatch records, on the title's thread; nothing else
+/// records into the list meanwhile.
 fn split_dispatch(this: This) {
     if !crate::queues::split_on() || this.is_null() {
         return;
@@ -489,9 +548,11 @@ fn split_dispatch(this: This) {
         return;
     }
     match list.host.as_mut() {
-        // A piece: the dispatch is one it holds.
+        // A piece: the dispatch is one it holds (and one of the stretch's,
+        // for [`ENDED`]).
         Some(host) if host.piece => {
             SPLIT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            list.split_stretch += 1;
         }
         Some(_) => {
             if list.split_clean {
@@ -514,12 +575,18 @@ fn split_dispatch(this: This) {
 }
 
 /// The compute split at what breaks a dispatch stretch
-/// ([`split_dispatch`]): everything the title records into the list
-/// besides a dispatch. A piece ends here — cut back to a direct list, its
-/// dispatches from here on recording there ([`cut_split`]) — and the
-/// stretch's count with it.
-fn split_break(this: This) {
-    split_break_of(this, true);
+/// ([`split_dispatch`]): what the title records into the list that a list
+/// of the compute kind may not hold, or that the layer records around it
+/// with no such care (`end`). A piece ends here — cut back to a direct
+/// list, its dispatches from here on recording there ([`cut_split`]) — and
+/// the stretch's count with it. Not a breaker, as for the cut metric: a
+/// dispatch's state (pipeline, roots, tables), the pipeline syncs (the
+/// cache action records nothing, the wait for earlier work is an ALL /
+/// COMMON global barrier a compute list records), a value write no queue
+/// waits for (written when its flight lands), a GPU or system timestamp
+/// (likewise), and an indirect execution of dispatches.
+fn split_break(this: This, end: End) {
+    split_break_of(this, true, end);
 }
 
 /// [`split_break`] where the title's barrier groups say what they hold
@@ -527,10 +594,10 @@ fn split_break(this: This) {
 /// one that holds nothing of that breaks nothing — the barrier is
 /// recorded into the piece as it is.
 fn split_barrier(this: This, asks: u8) {
-    split_break_of(this, asks != 0);
+    split_break_of(this, asks != 0, End::Barrier);
 }
 
-fn split_break_of(this: This, breaks: bool) {
+fn split_break_of(this: This, breaks: bool, end: End) {
     // (By `split_configured`: a piece open when the split turned itself
     // off still ends where it must.)
     if !crate::queues::split_configured() || this.is_null() || !breaks {
@@ -540,6 +607,15 @@ fn split_break_of(this: This, breaks: bool) {
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     if list.host.as_ref().is_some_and(|h| h.piece) {
         cut_split(this, false);
+    }
+    if list.split_clean && list.split_stretch >= ENDED_FROM {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ended = &ENDED[end as usize];
+        ended[0].fetch_add(1, Relaxed);
+        ended[1].fetch_add(u64::from(list.split_stretch), Relaxed);
+        if list.split_stretch >= crate::queues::split_n() {
+            ended[2].fetch_add(1, Relaxed);
+        }
     }
     list.split_clean = false;
     list.split_stretch = 0;
@@ -553,13 +629,36 @@ fn split_break_of(this: This, breaks: bool) {
 /// pieces asked for, which their own segments cannot
 /// (`crate::host::Host::execute_late`).
 fn split_close(this: This) {
-    split_break_of(this, true);
+    split_break(this, End::Close);
+}
+
+/// The compute split at a bottom-of-pipe value write of the title's into
+/// `[address, address + bytes)`: one a value wait has named ends its host
+/// list there ([`write_value`], [`end_at_write`]), and so the stretch
+/// ([`End::Write`]); with the consumer wait the part it ends goes behind
+/// the pieces before it ([`split_consume`]) — a queue waiting for the
+/// value goes behind that part's signal, and so behind them. Any other
+/// write records nothing on the card (it is made when its flight lands, in
+/// the line's order, behind every piece before it) and breaks nothing.
+fn split_write(this: This, address: u64, bytes: usize) {
+    if !crate::queues::split_configured()
+        || address == 0
+        || !crate::host::late()
+        || host_list(this).is_none()
+        || !waited(address, bytes)
+    {
+        return;
+    }
+    split_break(this, End::Write);
+    if crate::queues::split_wait_consumer() {
+        split_consume(this);
+    }
 }
 
 /// The compute split at a reset of the title's list: the stretch's count
 /// ends ([`split_dispatch`]).
 fn split_reset(this: This) {
-    if !crate::queues::split_on() || this.is_null() {
+    if !crate::queues::split_configured() || this.is_null() {
         return;
     }
     // SAFETY: as [`split_dispatch`]; the title resets a list it has
@@ -579,6 +678,9 @@ fn split_reset(this: This) {
 /// the part it is in where nothing was recorded since the piece (the cut
 /// would cut nothing). Whether any piece was waited for.
 fn split_consume(this: This) -> bool {
+    if !crate::queues::split_configured() || this.is_null() {
+        return false;
+    }
     // SAFETY: as [`split_dispatch`].
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     if list.split_pending == 0 {
@@ -657,16 +759,34 @@ fn cut_split(this: This, piece: bool) -> bool {
 /// The report's line of the compute split (`crate::queues::split_on`),
 /// per frame: the pieces cut and the dispatches they hold.
 pub(crate) fn split_log(frames: f64) {
-    let pieces = SPLIT[0].swap(0, std::sync::atomic::Ordering::Relaxed);
-    let dispatches = SPLIT[1].swap(0, std::sync::atomic::Ordering::Relaxed);
-    if pieces == 0 && dispatches == 0 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let pieces = SPLIT[0].swap(0, Relaxed);
+    let dispatches = SPLIT[1].swap(0, Relaxed);
+    let ended: Vec<[u64; 3]> = ENDED.iter().map(|e| e.each_ref().map(|c| c.swap(0, Relaxed))).collect();
+    if pieces == 0 && dispatches == 0 && ended.iter().all(|e| e[0] == 0) {
         return;
     }
+    let by: Vec<String> = ended
+        .iter()
+        .zip(END_NAMES)
+        .filter(|(e, _)| e[0] != 0)
+        .map(|(e, name)| {
+            format!(
+                "{name} {:.1} / {:.1} / {:.1}",
+                e[0] as f64 / frames,
+                e[1] as f64 / frames,
+                e[2] as f64 / frames
+            )
+        })
+        .collect();
     tracing::info!(
         "the compute split (LARP_COMPUTE_SPLIT), per frame over {frames:.0} frames: {:.1} pieces cut, \
-         {:.1} dispatches on the compute queue",
+         {:.1} dispatches on the compute queue; the dispatch stretches of {ENDED_FROM} or more that ended, \
+         by what ended them (stretches / dispatches in them / of them cut into a piece, at {} or more): {}",
         pieces as f64 / frames,
         dispatches as f64 / frames,
+        crate::queues::split_n(),
+        if by.is_empty() { "none".to_owned() } else { by.join("; ") },
     );
 }
 
@@ -1321,7 +1441,11 @@ const UAV_BARRIER: Barrier = Barrier {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
-    split_break(this);
+    split_break(this, End::Legacy);
+    // Its states are not told apart: with the consumer wait, a consumer.
+    if crate::queues::split_wait_consumer() {
+        split_consume(this);
+    }
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1491,7 +1615,7 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
-    split_break(this);
+    split_break(this, End::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
@@ -1518,7 +1642,7 @@ fn unlike(dst: This, src: This) -> bool {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
-    split_break(this);
+    split_break(this, End::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1553,7 +1677,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
-    split_break(this);
+    split_break(this, End::Copy);
     copy_resource(this, dst, src);
 }
 
@@ -1579,7 +1703,7 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    split_break(this);
+    split_break(this, End::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -1918,7 +2042,7 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
-    split_break(this);
+    split_break(this, End::Copy);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1931,7 +2055,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("list: resolve");
-    split_break(this);
+    split_break(this, End::Clear);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
@@ -2000,7 +2124,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
-    split_break(this);
+    split_break(this, End::Clear);
     let _zone = larp_tracy::zone_fine!("list: clear");
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
@@ -2051,7 +2175,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    split_break(this);
+    split_break(this, End::Clear);
     let _zone = larp_tracy::zone_fine!("list: clear");
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -2097,7 +2221,7 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    split_break(this);
+    split_break(this, End::Copy);
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -2177,7 +2301,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    split_break(this);
+    split_break(this, End::Query);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2185,7 +2309,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    split_break(this);
+    split_break(this, End::Query);
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -2212,7 +2336,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
-    split_break(this);
+    split_break(this, End::Query);
     let _zone = larp_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -2278,7 +2402,6 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
-    split_break(this);
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -2289,9 +2412,11 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
 extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
-    split_break(this);
-    // A wait of the title's for earlier work (an ALL / COMMON barrier)
-    // orders against the compute work before it: a consumer.
+    // The compute split: an ALL / COMMON global barrier, which a list of
+    // the compute kind records too — it breaks no stretch (as for the cut
+    // metric, `crate::barriers::sync_wait`). In a piece it orders within
+    // it; in a direct part it orders against the pieces before it: a
+    // consumer.
     if crate::queues::split_wait_consumer() {
         split_consume(this);
     }
@@ -2568,7 +2693,7 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
-        super::split_break(this);
+        super::split_break(this, super::End::Draw);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2590,7 +2715,7 @@ mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-        super::split_break(this);
+        super::split_break(this, super::End::Draw);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -2609,7 +2734,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
-        super::split_break(this);
+        super::split_break(this, super::End::Draw);
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -2627,7 +2752,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
-        super::split_break(this);
+        super::split_break(this, super::End::Draw);
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         with_state(this, |list, s| {
@@ -2661,7 +2786,14 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    split_break(this);
+    // The compute split: an indirect execution of dispatches is a dispatch
+    // of the stretch (`crate::draw::State::execute_indirect` binds its
+    // compute pipeline, counted by the cut metric as any dispatch); of
+    // draws, a breaker.
+    match crate::signature::layout(signature) {
+        Some((_, [[2 | 105, ..]])) => split_dispatch(this),
+        _ => split_break(this, End::Draw),
+    }
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
@@ -2851,7 +2983,7 @@ extern "system" fn wait_value(
     mask: u32,
     _flags: u32,
 ) {
-    split_break(this);
+    split_break(this, End::Wait);
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
 extern "system" fn wait_value64(
@@ -2861,7 +2993,7 @@ extern "system" fn wait_value64(
     reference: u64,
     _flags: u32,
 ) {
-    split_break(this);
+    split_break(this, End::Wait);
     wait_for(this, address, comparison, reference, None);
 }
 
@@ -2874,7 +3006,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let asks = crate::barriers::asks(count, groups);
     if asks != 0 {
         split_barrier(this, asks);
-    } else if crate::queues::split_wait_consumer()
+    }
+    // (A barrier that ends a piece is most often its consumer: the part it
+    // starts goes behind the piece — the barrier no longer stands on the
+    // queue the piece ran on.)
+    if crate::queues::split_wait_consumer()
         && crate::barriers::consumer(count, groups)
         && split_consume(this)
     {
@@ -2916,13 +3052,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    split_break(this);
+    split_write(this, address, 4);
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
-    split_break(this);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2930,6 +3065,10 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
+    // (A timestamp is made when its flight lands: never a breaker.)
+    if let Written::Value(_) = what {
+        split_write(this, address, 8);
+    }
     crate::queues::write(match what {
         Written::GpuTimestamp => crate::queues::WRITE_GPU_CLOCK,
         Written::SystemTimestamp => crate::queues::WRITE_SYSTEM_CLOCK,

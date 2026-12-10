@@ -1098,8 +1098,9 @@ pub(crate) fn asks(count: u32, groups: *const u8) -> u8 {
 }
 
 /// Whether the title's barrier groups order against compute work before
-/// them: an entry's before side names the compute stage or every stage, or
-/// unordered access. The compute split's consumer of a piece
+/// them: an entry's before side names the compute stage, every shading
+/// stage (ALL_SHADING holds compute) or every stage, or unordered access.
+/// The compute split's consumer of a piece
 /// (`crate::queues::split_wait_consumer`; [`asks`] for what breaks a
 /// stretch). Read and nothing recorded.
 pub(crate) fn consumer(count: u32, groups: *const u8) -> bool {
@@ -1108,15 +1109,15 @@ pub(crate) fn consumer(count: u32, groups: *const u8) -> bool {
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
-        let stage = SYNC_ALL | SYNC_COMPUTE_SHADING;
-        read.kept
-            .iter()
-            .any(|g| g.sync[0] & stage != 0 || g.access[0] & ACCESS_UNORDERED_ACCESS != 0)
-            || read
-                .textures
-                .iter()
-                .any(|t| t.sync[0] & stage != 0 || t.access[0] & ACCESS_UNORDERED_ACCESS != 0)
+        read.kept.iter().any(|g| consumes(g.sync[0], g.access[0]))
+            || read.textures.iter().any(|t| consumes(t.sync[0], t.access[0]))
     })
+}
+
+/// Whether an entry's before side (`sync`, `access`) orders against
+/// compute work before it ([`consumer`]).
+fn consumes(sync: u32, access: u32) -> bool {
+    sync & (SYNC_ALL | SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING) != 0 || access & ACCESS_UNORDERED_ACCESS != 0
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1771,6 +1772,21 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The compute split's consumer wait: a barrier whose before side
+    /// names compute work — its stage, every shading stage (which holds
+    /// it), every stage, or unordered access — orders against a piece
+    /// before it; one of the graphics stages alone does not.
+    #[test]
+    fn a_consumer_names_compute_work_on_its_before_side() {
+        assert!(consumes(SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE));
+        assert!(consumes(SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        assert!(consumes(SYNC_ALL, ACCESS_COMMON));
+        assert!(consumes(SYNC_DEPTH_STENCIL, ACCESS_UNORDERED_ACCESS));
+        assert!(!consumes(SYNC_DEPTH_STENCIL, ACCESS_SHADER_RESOURCE));
+        assert!(!consumes(SYNC_COPY, ACCESS_COPY_SOURCE));
+        assert!(!consumes(SYNC_NONE, ACCESS_NO_ACCESS));
+    }
 
     /// The wait is ahead of the one program, on an Intel adapter, unless asked otherwise.
     #[test]
