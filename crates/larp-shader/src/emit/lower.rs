@@ -2312,7 +2312,21 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
 }
 
 pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+    if is_nvidia || host_float_any_vendor() { raw_bits & 0b111 } else { 0 }
+}
+
+/// `LARP_HOST_FLOAT_INTEL=1`: let `LARP_HOST_FLOAT` apply off NVIDIA too
+/// (an Arc B70 experiment; the bits keep their meaning and their cache key).
+fn host_float_any_vendor() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_HOST_FLOAT_INTEL").as_deref() == Ok("1"))
+    }
 }
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
