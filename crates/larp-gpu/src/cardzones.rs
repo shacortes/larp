@@ -961,6 +961,9 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    // Both queues' stretches by class ([`class`]): milliseconds, stretches, kinds.
+    let mut classes = [(0.0f64, 0u64, 0usize); CLASSES.len()];
+    let mut gaps_ms = 0.0;
     for queue in 0..2 {
         let hz = crate::host::host_if_initialized()
             .and_then(|h| h.queue_clock(queue))
@@ -982,6 +985,11 @@ pub(crate) fn report() {
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
+        for (name, s) in &sums {
+            let c = &mut classes[class(name)];
+            *c = (c.0 + ms(s.ticks) / frames, c.1 + s.stretches, c.2 + 1);
+        }
+        gaps_ms += ms(gaps.all.ticks) / frames;
         all.extend(
             sums.into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
@@ -1047,6 +1055,16 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    let by_class: Vec<String> = CLASSES
+        .iter()
+        .zip(classes)
+        .map(|(name, (ms, stretches, kinds))| format!("{name} {ms:.3} ({:.1}, {kinds})", stretches as f64 / frames))
+        .collect();
+    tracing::info!(
+        "the card's time by class (LARP_CARD_TIMES), per frame over {frames:.0} frames, both queues, as ms a frame (stretches a          frame, kinds): {}; all stretches {:.1} a frame; between lists {gaps_ms:.3} ms, not in the classes",
+        by_class.join("; "),
+        classes.iter().map(|c| c.1).sum::<u64>() as f64 / frames,
+    );
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1062,6 +1080,39 @@ pub(crate) fn report() {
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
 /// [`report`] finds the draws by it).
 const DRAWS: &str = "draws: ";
+
+/// The classes [`report`] sums every stretch under ([`class`]), so that the
+/// kinds too light for the heaviest forty are counted too.
+const CLASSES: [&str; 6] = [
+    "draws of mesh pipelines",
+    "draws of vertex pipelines",
+    "other draws",
+    "dispatches",
+    "the layer's own passes",
+    "the title's work at a list's start and behind its upscaler",
+];
+
+/// The class of a mark's name, an index of [`CLASSES`]: a pipeline's draws
+/// by its first stages (one with a mesh program is a mesh pipeline), a
+/// dispatch (a compute program's name, or "dispatches" without one), the
+/// layer's own passes ("layer: "), and the marks that hold no draw or
+/// dispatch of the title's ([`START`], [`AFTER_UPSCALER`]). A program the
+/// names file names keeps its stage in brackets ([`program`]).
+fn class(name: &str) -> usize {
+    let has = |stage: &str| name.contains(&format!("{stage} "));
+    if let Some(programs) = name.strip_prefix(DRAWS) {
+        let has = |stage: &str| programs.contains(&format!("{stage} "));
+        return if has("mesh") { 0 } else if has("vertex") { 1 } else { 2 };
+    }
+    match name {
+        "draws" => 2,
+        "dispatches" => 3,
+        START | AFTER_UPSCALER => 5,
+        _ if name.starts_with("layer: ") => 4,
+        _ if has("compute") => 3,
+        _ => 5,
+    }
+}
 
 /// What a pipeline's work goes under: its programs, each by [`program`]
 /// and joined by " + ". Made once per pipeline and kept.
@@ -1099,6 +1150,32 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
+    }
+}
+
+#[cfg(test)]
+mod class_tests {
+    use super::{AFTER_UPSCALER, CLASSES, START, class};
+
+    #[test]
+    fn a_marks_name_gives_its_class() {
+        let cases = [
+            ("draws: mesh b7a81f5b96f4ca93 + pixel 43e24028d4a1faef", "draws of mesh pipelines"),
+            ("draws: amplification 0123456789abcdef + mesh b7a81f5b96f4ca93", "draws of mesh pipelines"),
+            ("draws: vertex 25ebc92075b62822 + pixel 48e74d16cbfa45e3", "draws of vertex pipelines"),
+            ("draws: sky [vertex 25ebc92075b62822] + sky [pixel 48e74d16cbfa45e3]", "draws of vertex pipelines"),
+            ("draws", "other draws"),
+            ("compute 0a5ecfee6b79e13b", "dispatches"),
+            ("histogram [compute 0a5ecfee6b79e13b]", "dispatches"),
+            ("dispatches", "dispatches"),
+            ("layer: ray-tracing structure builds", "the layer's own passes"),
+            ("layer: XeSS upscaling", "the layer's own passes"),
+            (START, "the title's work at a list's start and behind its upscaler"),
+            (AFTER_UPSCALER, "the title's work at a list's start and behind its upscaler"),
+        ];
+        for (name, wanted) in cases {
+            assert_eq!(CLASSES[class(name)], wanted, "{name}");
+        }
     }
 }
 
