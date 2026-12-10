@@ -97,6 +97,8 @@ The render engine is about 99% busy. Clock is 2.8 GHz (RP0, the maximum) at 181 
 | **Async compute: compute split onto CCS** (`LARP_COMPUTE_SPLIT`, see below) | 14–20 fps, always slower | ❌ |
 | **Host float fast paths on Intel** (`LARP_HOST_FLOAT_INTEL=1`): `=4` exact med3 | 21.3 against 21.2 | ❌ (noise) |
 | same, `=7` all bits (not bit-exact) | 21.7 against 21.2 | ❌ (+0.5, inexact) |
+| **Mesa's driconf defaults for vkd3d** (the custom ICD never loaded them: built with `DATADIR=/usr/local/share`, which is missing). Via `DRIRC_CONFIGDIR`, fresh caches: the 3 perf options (`anv_state_cache_perf_fix`, `anv_promote_cbv_to_push_buffers`, `anv_enable_push_pointer_promotion`) | 21.2 against 20.8 | ❌ (noise) |
+| same, Mesa's full stock `00-anv-defaults.conf` | 20.9 against 20.8 | ❌ (noise) |
 | **Merge neighbouring buffer loads** (`LARP_MERGE_LOADS=1`, bit-exact) | 21.1 against 20.8; the first run crashed once at load | ❌ (noise) |
 
 ## Async compute (issue #1, idea 1): measured dead
@@ -176,6 +178,7 @@ Per-lane errors under jay SIMD32: about 5.7 M each in lanes 0–15 and about 45.
 - **gamescope's `-W/-H` does not change the render size.** Use `LARP_RESOLUTION` with one of its presets. An unsupported size such as `1600x900` silently falls back to 4K.
 - **`LARP_UPSCALER=fsr` without `LARP_FSR_PATH`** silently falls back to the title's own upscaler at a non-native scale, giving a false ~30 fps "native". Check `max_render=` in the log.
 - **The pipeline cache is keyed on the vkd3d blob header, not on `INTEL_*` env.** To test `INTEL_*` flags, use a separate `LARP_CACHE_DIR` plus `MESA_SHADER_CACHE_DISABLE=true`.
+- **A Mesa built with the default prefix looks for driconf in `/usr/local/share/drirc.d`.** If that is missing, the per-app defaults are silently off. Here it made no measurable difference, but set `DRIRC_CONFIGDIR` or build with `--prefix=/usr` to match a normal install.
 - **`LARP_CARD_TIMES` slows the run** (21 → about 15 fps). Read its shares, not its fps.
 
 ## Branches in this fork
